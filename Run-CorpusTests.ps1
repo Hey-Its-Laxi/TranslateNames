@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Runs the Translate Names failure suite against a generated corpus.
+    Runs the Laxi's Filenames Translator failure suite against a generated corpus.
 
 .DESCRIPTION
     Exercises the app the way a hostile user or a hostile filesystem would:
@@ -100,7 +100,8 @@ function Clear-SmokeEnvironment {
             'TRANSLATENAMES_SMOKE_APPLY', 'TRANSLATENAMES_SMOKE_STEPS', 'TRANSLATENAMES_SMOKE_FOLDER',
             'TRANSLATENAMES_SMOKE_UNDO', 'TRANSLATENAMES_SMOKE_REPORT', 'TRANSLATENAMES_SMOKE_SHOT',
             'TRANSLATENAMES_SMOKE_EDIT', 'TRANSLATENAMES_SMOKE_HELP', 'TRANSLATENAMES_SMOKE_HELP_SIZE',
-            'TRANSLATENAMES_SMOKE_HELP_REPORT', 'TRANSLATENAMES_DPI_SCALE')) {
+            'TRANSLATENAMES_SMOKE_HELP_REPORT', 'TRANSLATENAMES_SMOKE_GLOSSARY', 'TRANSLATENAMES_SMOKE_INCLUDE',
+            'TRANSLATENAMES_SMOKE_LIST', 'TRANSLATENAMES_DPI_SCALE', 'TRANSLATENAMES_SMOKE_URL_LOG')) {
         Remove-Item -Path ('Env:' + $name) -ErrorAction SilentlyContinue
     }
 }
@@ -110,7 +111,8 @@ function Invoke-SmokeApp {
         [string]$Folder,
         [string]$DataDir,
         [switch]$Undo,
-        [int]$Steps = 6000
+        [int]$Steps = 6000,
+        [string]$UrlLog = ''
     )
     $reportPath = Join-Path $script:Lab ('report-' + [guid]::NewGuid().ToString('N') + '.txt')
     $env:TRANSLATENAMES_SMOKE_APPLY = '1'
@@ -118,6 +120,7 @@ function Invoke-SmokeApp {
     $env:TRANSLATENAMES_SMOKE_REPORT = $reportPath
     if ($Folder) { $env:TRANSLATENAMES_SMOKE_FOLDER = $Folder }
     if ($Undo)   { $env:TRANSLATENAMES_SMOKE_UNDO = '1' } else { Remove-Item 'Env:TRANSLATENAMES_SMOKE_UNDO' -ErrorAction SilentlyContinue }
+    if ($UrlLog) { $env:TRANSLATENAMES_SMOKE_URL_LOG = $UrlLog } else { Remove-Item 'Env:TRANSLATENAMES_SMOKE_URL_LOG' -ErrorAction SilentlyContinue }
 
     $text = & $script:AppExe -NoProfile -NoLogo -STA -ExecutionPolicy Bypass -File $script:AppPath -DataDir $DataDir 2>&1 | Out-String
     $code = $LASTEXITCODE
@@ -131,7 +134,12 @@ function Invoke-SmokeApp {
         }
         Remove-Item -LiteralPath $reportPath -Force -ErrorAction SilentlyContinue
     }
-    return [pscustomobject]@{ ExitCode = $code; Report = $report; Output = $text }
+    $urlLogText = ''
+    if ($UrlLog -and (Test-Path -LiteralPath $UrlLog)) {
+        $urlLogText = ([System.IO.File]::ReadAllText($UrlLog)).Trim()
+        Remove-Item -LiteralPath $UrlLog -Force -ErrorAction SilentlyContinue
+    }
+    return [pscustomobject]@{ ExitCode = $code; Report = $report; Output = $text; UrlLog = $urlLogText }
 }
 
 function Invoke-HeadlessPlan {
@@ -139,8 +147,18 @@ function Invoke-HeadlessPlan {
     $arguments = @('-Plan', $Folder, '-PlanOut', $CsvPath, '-DataDir', $DataDir)
     if (-not $Online) { $arguments += '-NoNetwork' }
     if (-not $VerboseOutput) { $arguments += '-Quiet' }
-    $text = & $script:AppExe -NoProfile -NoLogo -ExecutionPolicy Bypass -File $script:AppPath @arguments 2>&1 | Out-String
-    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $text }
+    # -Plan writes a fatal message to stderr (by design). Windows PowerShell
+    # turns redirected stderr into an error record, and this script runs with
+    # ErrorActionPreference=Stop, so relax it around the native call.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $text = & $script:AppExe -NoProfile -NoLogo -ExecutionPolicy Bypass -File $script:AppPath @arguments 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    return [pscustomobject]@{ ExitCode = $code; Output = $text }
 }
 
 function Initialize-WorkCopy {
@@ -222,7 +240,7 @@ function Format-Diff {
 }
 
 Write-Host ""
-Write-Host ("Translate Names failure suite") -ForegroundColor Cyan
+Write-Host ("Laxi's Filenames Translator failure suite") -ForegroundColor Cyan
 Write-Host ("  app:     " + $script:AppPath)
 Write-Host ("  corpus:  " + $CorpusPath)
 Write-Host ("  entries: " + $manifest.Entries.Count + "  long paths: " + $manifest.IncludeLongPaths)
@@ -269,6 +287,10 @@ Add-Check 'apply saw a non-empty preview' ($previewCount -gt 0) ("preview=" + $p
 $undoCount = 0
 if ($apply.Report.ContainsKey('undoCount')) { $undoCount = [int]$apply.Report['undoCount'] }
 Add-Check 'apply wrote journal entries' ($undoCount -gt 0) ("undoCount=" + $undoCount)
+Add-Check 'main window uses the new app name' ([string]$apply.Report['title'] -like "Laxi's Filenames Translator *") ([string]$apply.Report['title'])
+$applyCols = ([string]$apply.Report['columns']) -split '/'
+Add-Check 'all seven list columns fit without horizontal scrolling' ($applyCols.Count -eq 2 -and [int]$applyCols[0] -le [int]$applyCols[1]) ([string]$apply.Report['columns'])
+Add-Check 'header title fits beside the header buttons' ([string]$apply.Report['titleFits'] -like 'True*') ([string]$apply.Report['titleFits'])
 
 $afterApply = Get-TreeState $applyWork
 $baselineFiles = @($baseline | Where-Object { $_.StartsWith('F|') })
@@ -430,13 +452,20 @@ Add-Check 'settings round-trip applies values' (($settingsLines['target'] -eq 'G
 Add-Check 'reset restores defaults' (($settingsLines['afterResetTarget'] -eq 'English') -and ($settingsLines['afterResetTemplate'] -eq '{translated}')) ([string]$settingsLines['afterResetTarget'])
 Add-Check 'diagnostics include the version' ($settingsLines['diagnosticsHasVersion'] -eq 'True') ([string]$settingsLines['diagnosticsHasVersion'])
 Add-Check 'system roots are flagged' ($settingsLines['protectedDrive'] -eq 'a drive root') ([string]$settingsLines['protectedDrive'])
-Add-Check 'filters select the right rows' (($settingsLines['filterFailedOnly'] -eq 'True') -and ($settingsLines['filterFind'] -eq 'True')) ([string]$settingsLines['filterFailedOnly'])
+Add-Check 'filters select the right rows' (($settingsLines['filterFailedOnly'] -eq 'True') -and ($settingsLines['filterConflictOnly'] -eq 'True') -and ($settingsLines['filterHideUnchanged'] -eq 'True') -and ($settingsLines['filterFind'] -eq 'True') -and ($settingsLines['filterFindMiss'] -eq 'True') -and ($settingsLines['filterAll'] -eq 'True')) ([string]$settingsLines['filterFailedOnly'] + '/' + [string]$settingsLines['filterConflictOnly'] + '/' + [string]$settingsLines['filterHideUnchanged'])
 Add-Check 'column widths are persisted' ($settingsLines['columnsPersisted'] -eq 'True') ([string]$settingsLines['columnsPersisted'])
-Add-Check 'simple and advanced layouts switch' (($settingsLines['advancedOptionsVisible'] -eq 'True') -and ($settingsLines['simpleOptionsHidden'] -eq 'True') -and ($settingsLines['advancedTargetInHeader'] -eq 'True') -and ($settingsLines['advancedSourceInHeader'] -eq 'True') -and ($settingsLines['advancedLimitsInGrid'] -eq 'True') -and ($settingsLines['simpleTargetInHeader'] -eq 'True') -and ($settingsLines['simpleSourceInHeader'] -eq 'True')) ([string]$settingsLines['advancedTargetInHeader'])
-Add-Check 'simple mode hides the filter bar and keeps the include menu' (($settingsLines['advancedFilterVisible'] -eq 'True') -and ($settingsLines['simpleFilterHidden'] -eq 'True') -and ($settingsLines['simpleIncludeVisible'] -eq 'True') -and ($settingsLines['advancedIncludeHidden'] -eq 'True')) ([string]$settingsLines['simpleIncludeVisible'])
-Add-Check 'include menu drives the include checkboxes' ($settingsLines['includeMenuChecksFile'] -eq 'True') ([string]$settingsLines['includeMenuChecksFile'])
-Add-Check 'hidden options collapse their rows' (([int]$settingsLines['advancedOptionsRow'] -gt 0) -and ([int]$settingsLines['simpleOptionsRow'] -eq 0) -and ([int]$settingsLines['advancedFilterRow'] -gt 0) -and ([int]$settingsLines['simpleFilterRow'] -eq 0) -and ([int]$settingsLines['simpleListRow'] -gt 0)) ("simpleOptions=" + $settingsLines['simpleOptionsRow'] + ' advancedOptions=' + $settingsLines['advancedOptionsRow'] + ' simpleList=' + $settingsLines['simpleListRow'])
-Add-Check 'ui mode round-trips through settings' (($settingsLines['afterResetUiMode'] -eq 'Simple') -and ($settingsLines['uiModeDefault'] -eq 'Simple')) ([string]$settingsLines['afterResetUiMode'])
+Add-Check 'new defaults: batch on, offline off' (($settingsLines['defaultBatch'] -eq 'True') -and ($settingsLines['defaultOffline'] -eq 'True')) ([string]$settingsLines['defaultBatch'] + '/' + [string]$settingsLines['defaultOffline'])
+Add-Check 'removed legacy settings keys are gone' ($settingsLines['legacyKeysRemoved'] -eq 'True') ([string]$settingsLines['legacyKeysRemoved'])
+Add-Check 'batch and offline round-trip through settings' (($settingsLines['batchApplied'] -eq 'False') -and ($settingsLines['offlineApplied'] -eq 'True') -and ($settingsLines['afterResetOffline'] -eq 'False') -and ($settingsLines['afterResetBatch'] -eq 'True') -and ($settingsLines['diagnosticsHasBatch'] -eq 'True') -and ($settingsLines['diagnosticsHasOffline'] -eq 'True')) ([string]$settingsLines['batchApplied'] + '/' + [string]$settingsLines['offlineApplied'])
+Add-Check 'swap languages trades source and target' (($settingsLines['swap'] -eq 'English>Spanish') -and ($settingsLines['swapFallback'] -eq 'English>Spanish') -and ($settingsLines['swapSameRefused'] -eq 'True') -and ($settingsLines['swapSameKept'] -eq 'English>English')) ([string]$settingsLines['swap'] + ' ' + [string]$settingsLines['swapFallback'] + ' ' + [string]$settingsLines['swapSameRefused'])
+Add-Check 'offline toggle reports its state' ($settingsLines['offlineStatus'] -eq 'True') ([string]$settingsLines['offlineStatus'])
+Add-Check 'include guard keeps one item type selected' ($settingsLines['includeGuard'] -eq 'True/False') ([string]$settingsLines['includeGuard'])
+Add-Check 'options dialog opens and returns its panel' (($settingsLines['optionsControls'] -eq 'True') -and ($settingsLines['optionsDialogOpens'] -eq 'True') -and ($settingsLines['optionsPanelDetached'] -eq 'True')) ([string]$settingsLines['optionsDialogOpens'] + ' ' + [string]$settingsLines['optionsPanelDetached'])
+Add-Check 'options dialog uses the new app name' ($settingsLines['dialogTitle'] -like "Laxi's Filenames Translator*") ([string]$settingsLines['dialogTitle'])
+Add-Check 'options dialog has an Open Google Translate button' (($settingsLines['googleButton'] -eq 'Open Google Translate/True') -and ($settingsLines['googleUrl'] -eq 'https://translate.google.com/?sl=auto&tl=de&op=translate')) ([string]$settingsLines['googleButton'] + ' ' + [string]$settingsLines['googleUrl'])
+Add-Check 'main and options captions use the non-copy label type' (($settingsLines['quietLabels'] -eq 'True') -and ($settingsLines['plainLabels'] -eq '0/')) ([string]$settingsLines['quietLabels'] + ' plain=' + [string]$settingsLines['plainLabels'])
+Add-Check 'double-clicking a caption leaves the clipboard unchanged' ($settingsLines['labelDoubleClickKeepsClipboard'] -eq 'True') ([string]$settingsLines['labelDoubleClickKeepsClipboard'])
+Add-Check 'options content and long captions fit the dialog' (($settingsLines['optionsFits'] -eq 'True') -and ($settingsLines['protectTextFits'] -eq 'True') -and ($settingsLines['scanRowFits'] -eq 'True') -and ($settingsLines['inlineRowFits'] -eq 'True')) ([string]$settingsLines['optionsContent'] + ' protect=' + [string]$settingsLines['protectTextFits'] + ' scan=' + [string]$settingsLines['scanRowFits'] + ' suffix=' + [string]$settingsLines['inlineRowFits'])
 Add-Check 'all settings checks passed' ($settingsLines['result'] -eq 'PASS') ([string]$settingsLines['stack'])
 
 # --- 9. virtual list benchmark ---------------------------------------------
@@ -564,24 +593,52 @@ Add-Check 'the edit produced a final target' ($virtualLines['editedTarget'] -eq 
 Add-Check 'row counting is a single pass' (([int]$virtualLines['countsMs']) -lt 400) ([string]$virtualLines['countsMs'])
 Add-Check 'all virtual checks passed' ($virtualLines['result'] -eq 'PASS') ([string]$virtualLines['stack'])
 
-# --- 10. parallel workers and throttling -----------------------------------
+# --- 11. offline mode, batch defaults and 429 shutdown ----------------------
 
-Write-Host "11. Parallel workers and throttling" -ForegroundColor Cyan
-$parallelWork = Initialize-WorkCopy 'work-parallel'
-$parallelData = New-TestDataDir 'data-parallel'
-$parallelSettingsPath = Join-Path $parallelData 'settings.json'
-$parallelSettings = Get-Content -LiteralPath $parallelSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$parallelSettings | Add-Member -NotePropertyName ParallelRequests -NotePropertyValue 3 -Force
-[System.IO.File]::WriteAllText($parallelSettingsPath, ($parallelSettings | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
-$parallelBaseline = Get-TreeState $parallelWork
-$parallelApply = Invoke-SmokeApp -Folder $parallelWork -DataDir $parallelData
-Add-Check 'parallel apply exits 0' ($parallelApply.ExitCode -eq 0) ("exit " + $parallelApply.ExitCode)
-Add-Check 'parallel apply produced rows' ([int]$parallelApply.Report['preview'] -gt 0) ([string]$parallelApply.Report['preview'])
-$parallelUndo = Invoke-SmokeApp -DataDir $parallelData -Undo
-Add-Check 'parallel undo exits 0' ($parallelUndo.ExitCode -eq 0) ("exit " + $parallelUndo.ExitCode)
-$parallelRestored = Get-TreeState $parallelWork
-$parallelDiff = Get-StateDiff $parallelBaseline $parallelRestored
-Add-Check 'parallel apply/undo restores the baseline' ($parallelDiff.Count -eq 0) (Format-Diff $parallelDiff)
+Write-Host "11. Offline mode, batch defaults and 429 shutdown" -ForegroundColor Cyan
+
+# Offline mode: a full preview/apply/undo round trip must work from the seeded
+# cache with no provider call at all. TRANSLATENAMES_TEST_NETFAIL makes any real
+# request throw, so an accidental network call fails the run.
+$offlineWork = Initialize-WorkCopy 'work-offline'
+$offlineBaseline = Get-TreeState $offlineWork
+$offlineData = New-TestDataDir 'data-offline'
+$offlineSettingsPath = Join-Path $offlineData 'settings.json'
+$offlineSettings = Get-Content -LiteralPath $offlineSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$offlineSettings | Add-Member -NotePropertyName Offline -NotePropertyValue $true -Force
+$offlineSettings | Add-Member -NotePropertyName BatchRequests -NotePropertyValue $true -Force
+[System.IO.File]::WriteAllText($offlineSettingsPath, ($offlineSettings | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+$env:TRANSLATENAMES_TEST_NETFAIL = '1'
+$offlineApply = Invoke-SmokeApp -Folder $offlineWork -DataDir $offlineData
+Remove-Item -Path 'Env:TRANSLATENAMES_TEST_NETFAIL' -ErrorAction SilentlyContinue
+Add-Check 'offline apply exits 0 without any network call' ($offlineApply.ExitCode -eq 0) ("exit " + $offlineApply.ExitCode)
+Add-Check 'offline preview uses cached names' (([int]$offlineApply.Report['preview'] -gt 0) -and (([string]$offlineApply.Report['status']) -notmatch 'NETFAIL|Unable to connect')) ([string]$offlineApply.Report['preview'] + ' / ' + [string]$offlineApply.Report['status'])
+$offlineUndo = Invoke-SmokeApp -DataDir $offlineData -Undo
+Add-Check 'offline undo exits 0' ($offlineUndo.ExitCode -eq 0) ("exit " + $offlineUndo.ExitCode)
+$offlineRestored = Get-TreeState $offlineWork
+$offlineDiff = Get-StateDiff $offlineBaseline $offlineRestored
+Add-Check 'offline apply/undo restores the baseline' ($offlineDiff.Count -eq 0) (Format-Diff $offlineDiff)
+
+# Headless offline plan: a cached name is translated, an uncached one is
+# skipped (offline) - again with the network hook armed.
+$missFolder = Join-Path $script:Lab 'offline-miss'
+if (Test-Path -LiteralPath $missFolder) { Remove-Item -LiteralPath $missFolder -Recurse -Force }
+$null = New-Item -ItemType Directory -Path $missFolder -Force
+Set-Content -LiteralPath (Join-Path $missFolder 'cached name.txt') -Value 'x'
+Set-Content -LiteralPath (Join-Path $missFolder 'uncached name.txt') -Value 'x'
+$missData = New-TestDataDir 'data-offline-miss'
+$missCache = [ordered]@{ 'Google|auto|en|cached name' = @{ t = 'Cached Target'; d = 'ja' } }
+[System.IO.File]::WriteAllText((Join-Path $missData 'cache.json'), ($missCache | ConvertTo-Json -Depth 4 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+$missCsv = Join-Path $script:Lab 'plan-offline.csv'
+$env:TRANSLATENAMES_TEST_NETFAIL = '1'
+$missRun = Invoke-HeadlessPlan -Folder $missFolder -DataDir $missData -CsvPath $missCsv
+Remove-Item -Path 'Env:TRANSLATENAMES_TEST_NETFAIL' -ErrorAction SilentlyContinue
+$missRows = @()
+if (Test-Path -LiteralPath $missCsv) { $missRows = @(Import-Csv -LiteralPath $missCsv) }
+$missCached = @($missRows | Where-Object { $_.Status -eq 'Preview' -and $_.FinalName -eq 'Cached Target.txt' })
+$missSkipped = @($missRows | Where-Object { $_.Status -eq 'Skipped (offline)' -and $_.OriginalName -eq 'uncached name.txt' })
+Add-Check 'offline plan uses cache for cached names' (($missRun.ExitCode -eq 0) -and ($missCached.Count -eq 1)) ("exit " + $missRun.ExitCode + " rows=" + $missRows.Count + ' ' + $missRun.Output.Trim())
+Add-Check 'offline plan marks uncached names as skipped' ($missSkipped.Count -eq 1) (($missRows | ForEach-Object { $_.Status }) -join ',')
 
 $throttleFolder = Join-Path $script:Lab 'throttle-input'
 if (Test-Path -LiteralPath $throttleFolder) { Remove-Item -LiteralPath $throttleFolder -Recurse -Force }
@@ -594,9 +651,23 @@ $env:TRANSLATENAMES_TEST_THROTTLE = '1'
 $env:TRANSLATENAMES_TEST_THROTTLE_BASE_MS = '5'
 $throttleRun = Invoke-HeadlessPlan -Folder $throttleFolder -DataDir $throttleData -CsvPath $throttleCsv -Online -VerboseOutput
 Remove-Item -Path 'Env:TRANSLATENAMES_TEST_THROTTLE', 'Env:TRANSLATENAMES_TEST_THROTTLE_BASE_MS' -ErrorAction SilentlyContinue
-Add-Check 'synthetic throttling stops the scan' ($throttleRun.ExitCode -eq 2) ("exit " + $throttleRun.ExitCode)
-Add-Check 'throttle stop is reported clearly' ($throttleRun.Output -match 'throttl|rate-limit|Authentication') 'no throttle/rate text'
-Add-Check 'throttle stop is not a crash' ($throttleRun.Output -notmatch 'Unhandled|System\.Exception') 'exception text'
+Add-Check 'synthetic 429 stops the scan immediately' ($throttleRun.ExitCode -eq 2) ("exit " + $throttleRun.ExitCode + ' ' + $throttleRun.Output.Trim())
+Add-Check '429 stop is reported as a throttle stop' ($throttleRun.Output -match 'throttl') 'no throttle text'
+Add-Check '429 stop is not a crash' ($throttleRun.Output -notmatch 'Unhandled|System\.Exception') 'exception text'
+Add-Check '429 stop keeps cached names' (Test-Path -LiteralPath $throttleCsv) 'plan CSV missing'
+
+# The same synthetic throttle through the real window: the stop prompt offers
+# Google Translate and the browser URL is logged instead of launching a browser.
+$throttleGuiUrl = Join-Path $script:Lab ('throttle-url-' + [guid]::NewGuid().ToString('N') + '.txt')
+$throttleGuiData = New-TestDataDir 'data-throttle-gui'
+$env:TRANSLATENAMES_TEST_THROTTLE = '1'
+$env:TRANSLATENAMES_TEST_THROTTLE_BASE_MS = '5'
+$throttleGui = Invoke-SmokeApp -Folder $throttleFolder -DataDir $throttleGuiData -Steps 600 -UrlLog $throttleGuiUrl
+Remove-Item -Path 'Env:TRANSLATENAMES_TEST_THROTTLE', 'Env:TRANSLATENAMES_TEST_THROTTLE_BASE_MS' -ErrorAction SilentlyContinue
+$throttleGuiNames = @(Get-ChildItem -LiteralPath $throttleFolder -Force | ForEach-Object { $_.Name })
+Add-Check 'Google throttle stop offers to open Google Translate' (($throttleGui.ExitCode -eq 0) -and ($throttleGui.UrlLog -eq 'https://translate.google.com/?sl=auto&tl=en&op=translate')) ("exit " + $throttleGui.ExitCode + ' url=[' + $throttleGui.UrlLog + ']')
+Add-Check 'Google throttle stop status is a throttle stop' (([string]$throttleGui.Report['status']) -match '^Stopped:.*throttling') ([string]$throttleGui.Report['status'])
+Add-Check 'Google throttle stop leaves files untouched' ((($throttleGuiNames -join ',') -eq 'alpha name.txt,beta name.txt') -and ([string]$throttleGui.Report['status']) -notmatch 'Unhandled') ($throttleGuiNames -join ',')
 
 # --- 12. help window layout ------------------------------------------------
 
@@ -619,11 +690,37 @@ $helpClipped = @($helpButtons | Where-Object { $_ -notmatch 'inside=True' })
 $helpSectionLine = @($helpLines | Where-Object { $_ -like 'sections=*' })
 $helpSectionCount = 0
 if ($helpSectionLine.Count -gt 0) { [void][int]::TryParse(($helpSectionLine[0] -split '=')[1], [ref]$helpSectionCount) }
+$helpButtonCount = 0
+$helpCountLine = @($helpLines | Where-Object { $_ -like 'buttonCount=*' })
+if ($helpCountLine.Count -gt 0) { [void][int]::TryParse(($helpCountLine[0] -split '=')[1], [ref]$helpButtonCount) }
 Add-Check 'help smoke exits 0' ($helpExit -eq 0) ("exit " + $helpExit + ' ' + $helpRun)
-Add-Check 'help window still lists its sections' ($helpSectionCount -ge 10) ([string]$helpSectionCount)
-# Shrinking used to push Import/Reset settings off the right edge, where they
-# were unreachable. The row wraps instead, so every button must stay in bounds.
-Add-Check 'all six help buttons stay inside the window' (($helpButtons.Count -eq 6) -and ($helpClipped.Count -eq 0)) ($helpButtons -join ' ')
+$helpTitleLine = [string](@($helpLines | Where-Object { $_ -like 'title=*' } | Select-Object -First 1))
+Add-Check 'help dialog title uses the new app name' ($helpTitleLine -like "title=Laxi's Filenames Translator*") $helpTitleLine
+Add-Check 'help window lists its seven sections' ($helpSectionCount -eq 7) ([string]$helpSectionCount)
+Add-Check 'help window has the three action buttons' (($helpButtons.Count -eq 3) -and ($helpButtonCount -eq 3)) ("buttons=" + $helpButtons.Count + ' count=' + $helpButtonCount)
+Add-Check 'all help buttons stay inside the window at its smallest size' ($helpClipped.Count -eq 0) ($helpButtons -join ' ')
+
+# --- 13. glossary editor ---------------------------------------------------
+
+Write-Host "13. Glossary editor (quoted CSV, add/update/remove/save)" -ForegroundColor Cyan
+$glossaryData = New-TestDataDir 'data-glossary'
+$glossaryReport = Join-Path $script:Lab ('report-glossary-' + [guid]::NewGuid().ToString('N') + '.txt')
+$env:TRANSLATENAMES_SMOKE_GLOSSARY = $glossaryReport
+$glossaryRun = & $script:AppExe -NoProfile -NoLogo -STA -ExecutionPolicy Bypass -File $script:AppPath -DataDir $glossaryData 2>&1 | Out-String
+$glossaryExit = $LASTEXITCODE
+Remove-Item -Path 'Env:TRANSLATENAMES_SMOKE_GLOSSARY' -ErrorAction SilentlyContinue
+$glossaryLines = @{}
+if (Test-Path -LiteralPath $glossaryReport) {
+    foreach ($line in [System.IO.File]::ReadAllLines($glossaryReport)) {
+        if ($line -match '^([^=]+)=(.*)$') { $glossaryLines[$Matches[1]] = $Matches[2] }
+    }
+    Remove-Item -LiteralPath $glossaryReport -Force -ErrorAction SilentlyContinue
+}
+Add-Check 'glossary smoke exits 0' ($glossaryExit -eq 0) ("exit " + $glossaryExit + ' ' + $glossaryRun)
+Add-Check 'glossary parser handles quoted fields, a header after comments and case flags' (($glossaryLines['seeded'] -eq '3') -and ($glossaryLines['quoted'] -eq 'True') -and ($glossaryLines['case'] -eq 'True')) ([string]$glossaryLines['seeded'] + ' ' + [string]$glossaryLines['quoted'] + ' ' + [string]$glossaryLines['case'])
+Add-Check 'glossary dialog title uses the new app name' ([string]$glossaryLines['title'] -like "Laxi's Filenames Translator*Glossary*") ([string]$glossaryLines['title'])
+Add-Check 'glossary editor adds, updates and removes terms' (($glossaryLines['dialogRows'] -eq '3') -and ($glossaryLines['dialogCols'] -eq '3') -and ($glossaryLines['selectFills'] -eq 'True') -and ($glossaryLines['added'] -eq 'True') -and ($glossaryLines['updated'] -eq 'True') -and ($glossaryLines['removed'] -eq 'True')) ([string]$glossaryLines['selectFills'] + '/' + [string]$glossaryLines['added'] + '/' + [string]$glossaryLines['updated'] + '/' + [string]$glossaryLines['removed'])
+Add-Check 'glossary saves a reloadable quoted CSV' (($glossaryLines['saved'] -eq '3') -and ($glossaryLines['savedTerm'] -eq 'True') -and ($glossaryLines['savedQuoted'] -eq 'True') -and ($glossaryLines['savedPreamble'] -eq 'True') -and ($glossaryLines['savedCase'] -eq 'True') -and ($glossaryLines['result'] -eq 'PASS')) ([string]$glossaryLines['result'] + ' ' + [string]$glossaryLines['stack'])
 
 # --- summary ---------------------------------------------------------------
 
@@ -632,7 +729,7 @@ Write-Host ("Passed: {0}  Failed: {1}  Skipped: {2}" -f $script:Passes, $script:
 
 $summaryPath = Join-Path $script:Lab 'last-run.txt'
 $summary = New-Object System.Collections.Generic.List[string]
-$summary.Add(('Translate Names failure suite - ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')))
+$summary.Add(('Laxi''s Filenames Translator failure suite - ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')))
 $summary.Add(('App: ' + $script:AppPath))
 $summary.Add(('Corpus: ' + $CorpusPath))
 $summary.Add('')
@@ -648,12 +745,12 @@ if (-not $KeepScratch) {
     Get-ChildItem -LiteralPath $script:Lab -Filter 'report-*.txt' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     foreach ($name in @('work-plan', 'data-plan', 'work-apply', 'data-apply', 'work-lock', 'data-lock',
                         'data-corrupt', 'data-selftest', 'work-crash', 'data-crash', 'data-long', 'data-settings', 'data-virtual',
-                        'work-parallel', 'data-parallel', 'data-throttle', 'throttle-input', 'empty-folder',
-                        'data-help')) {
+                        'work-offline', 'data-offline', 'offline-miss', 'data-offline-miss', 'data-glossary',
+                        'data-throttle', 'throttle-input', 'empty-folder', 'data-help')) {
         $target = Join-Path $script:Lab $name
         if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    foreach ($file in @('plan.csv', 'plan-long.csv', 'plan-throttle.csv')) {
+    foreach ($file in @('plan.csv', 'plan-long.csv', 'plan-throttle.csv', 'plan-offline.csv')) {
         $target = Join-Path $script:Lab $file
         if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }
     }

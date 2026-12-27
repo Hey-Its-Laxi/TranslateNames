@@ -9,11 +9,16 @@
     Every rename is journalled so it can be undone, including after a restart.
 
     Highlights:
-      * Scanning and translating run in a background runspace, so the window
-        never freezes and the job can be cancelled at any point.
+      * One clean window: drop a folder, pick languages, preview, apply. All
+        other options live in a separate Options dialog.
+      * Google requests are batched (up to 24 names per request) with a
+        single-request fallback; DeepL uses corrected language codes and
+        clear auth/quota/language errors.
+      * Offline mode previews cached translations with no network at all.
       * File/folder names are segmented first: release tags (S01E02, 1080p,
         x265, group/bracket blocks, ...) are preserved verbatim and only the
-        natural-language parts are translated. A glossary overrides terms.
+        natural-language parts are translated. A glossary overrides terms,
+        and the built-in glossary editor writes the CSV for you.
       * Renames are planned before they run: name collisions with the disk and
         with the rest of the batch are resolved explicitly, and chains such as
         A -> B (where B is also being renamed) are reordered.
@@ -62,7 +67,7 @@
 
 .PARAMETER Portable
     Keep settings, cache, glossary and the undo journal in a TranslateNamesData
-    folder beside the app (or beside TranslateNames.exe) instead of
+    folder beside the app (or beside LaxisFilenamesTranslator.exe) instead of
     %LOCALAPPDATA%. Also enabled automatically by an empty file named
     TranslateNames.portable next to the executable.
 
@@ -74,7 +79,7 @@
     .\TranslateNamesApp.ps1 "D:\Downloads\Anime"
 
 .EXAMPLE
-    TranslateNames.exe "D:\Downloads\Anime"      (single-file build)
+    LaxisFilenamesTranslator.exe "D:\Downloads\Anime"   (single-file build)
 
 .EXAMPLE
     .\TranslateNamesApp.ps1 -SelfTest
@@ -114,11 +119,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$script:AppName    = 'Translate Names'
-$script:AppVersion = '2.8.8'
+# The product name is shown everywhere a person looks. Data folder names, the
+# portable marker, the temp folder, the single-instance mutex, the registry key
+# and the script file keep the old "TranslateNames" spelling so an update keeps
+# settings, cache, glossary, undo journal and installed context-menu entries.
+$script:AppName    = 'Laxi''s Filenames Translator'
+$script:AppVersion = '4.1.0'
 $script:ScriptPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
 $script:ScriptDir  = Split-Path -Parent $script:ScriptPath
-# When started from TranslateNames.exe the launcher exports its own path, so
+# When started from LaxisFilenamesTranslator.exe the launcher exports its own path, so
 # registry entries and portable data point at the real executable, not at the
 # temporary script copy the launcher extracts.
 $script:HostExe    = [string]$env:TRANSLATENAMES_HOST_EXE
@@ -178,7 +187,7 @@ function Install-ShellIntegration {
     }
     foreach ($root in $roots.Keys) {
         $null = New-Item -Path $root -Force
-        Set-ItemProperty -Path $root -Name '(default)' -Value 'Translate names...'
+        Set-ItemProperty -Path $root -Name '(default)' -Value 'Translate names with Laxi''s Filenames Translator...'
         Set-ItemProperty -Path $root -Name 'Icon' -Value 'imageres.dll,-5308'
         $null = New-Item -Path "$root\command" -Force
         Set-ItemProperty -Path "$root\command" -Name '(default)' -Value (Get-ShellVerbCommand $roots[$root])
@@ -249,6 +258,7 @@ $interopSource = @'
 using System;
 using System.Collections;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -350,6 +360,22 @@ namespace TranslateNames
             try { if (SetProcessDpiAwareness(1) == 0) return; } catch { }
             try { SetProcessDPIAware(); } catch { }
         }
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        private static extern IntPtr SendMessagePtr(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetClipboardSequenceNumber();
+
+        // Test hook: sends the message a mouse double-click delivers to a label
+        // and reports whether the clipboard sequence number stayed the same.
+        // GetClipboardSequenceNumber reads a counter, not clipboard content.
+        public static bool ProbeLabelDoubleClick(IntPtr hwnd)
+        {
+            uint before = GetClipboardSequenceNumber();
+            SendMessagePtr(hwnd, 0x0203, IntPtr.Zero, IntPtr.Zero);
+            return GetClipboardSequenceNumber() == before;
+        }
     }
 
     // ListView that does not flicker while thousands of rows stream in.
@@ -359,6 +385,26 @@ namespace TranslateNames
         {
             DoubleBuffered = true;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+        }
+    }
+
+    // A stock Label copies its text to the clipboard when double-clicked: the
+    // native static control does that since Vista (SS_NOTIFY, which WinForms
+    // sets) and there is no property to turn it off. Eat WM_LBUTTONDBLCLK in
+    // DefWndProc before the native control sees it, so captions stay plain
+    // text. Managed DoubleClick events still fire normally.
+    public class QuietLabel : Label
+    {
+        private const int WM_LBUTTONDBLCLK = 0x0203;
+
+        protected override void DefWndProc(ref Message m)
+        {
+            if (m.Msg == WM_LBUTTONDBLCLK)
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.DefWndProc(ref m);
         }
     }
 
@@ -407,6 +453,186 @@ namespace TranslateNames
 
             int result = Native.NaturalCompare(a.SubItems[Column].Text, b.SubItems[Column].Text);
             return Order == SortOrder.Descending ? -result : result;
+        }
+    }
+
+    // Rounded rectangle outline used by the flat modern controls.
+    public static class RoundedGeometry
+    {
+        public static GraphicsPath Rect(Rectangle bounds, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int diameter = radius * 2;
+            if (radius <= 0 || diameter >= bounds.Width || diameter >= bounds.Height)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            path.AddArc(bounds.X, bounds.Y, diameter, diameter, 180, 90);
+            path.AddArc(bounds.Right - diameter - 1, bounds.Y, diameter, diameter, 270, 90);
+            path.AddArc(bounds.Right - diameter - 1, bounds.Bottom - diameter - 1, diameter, diameter, 0, 90);
+            path.AddArc(bounds.X, bounds.Bottom - diameter - 1, diameter, diameter, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    // Flat, rounded button with hover and pressed states. Owner-drawn so the
+    // window keeps one look in light and dark mode instead of mixing the
+    // system button theme with custom colours.
+    public class ModernButton : Button
+    {
+        private bool hovering;
+        private bool pressing;
+        public int CornerRadius = 6;
+        public bool Outlined = false;
+        public Color OutlineColor = Color.Gray;
+        public Color HoverColor = Color.Empty;
+        public Color DownColor = Color.Empty;
+        public Color DisabledColor = Color.Gray;
+        public Color DisabledTextColor = Color.DimGray;
+
+        public ModernButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovering = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovering = false; pressing = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { pressing = true; Invalidate(); }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e) { pressing = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { hovering = false; pressing = false; Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color parentBack = Parent != null ? Parent.BackColor : SystemColors.Control;
+            g.Clear(parentBack);
+            Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color fill = BackColor;
+            if (!Enabled) fill = DisabledColor;
+            else if (pressing) fill = DownColor;
+            else if (hovering) fill = HoverColor;
+            using (GraphicsPath path = RoundedGeometry.Rect(bounds, CornerRadius))
+            {
+                using (SolidBrush brush = new SolidBrush(fill)) { g.FillPath(brush, path); }
+                if (Outlined)
+                {
+                    using (Pen pen = new Pen(OutlineColor)) { pen.Alignment = PenAlignment.Inset; g.DrawPath(pen, path); }
+                }
+            }
+            Color textColor = Enabled ? ForeColor : DisabledTextColor;
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, textColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (Focused && ShowFocusCues)
+            {
+                Rectangle focusRect = new Rectangle(3, 3, Width - 7, Height - 7);
+                ControlPaint.DrawFocusRectangle(g, focusRect, textColor, fill);
+            }
+        }
+    }
+
+    // Slim rounded progress bar; the stock ProgressBar ignores the theme and
+    // renders as a heavy Vista gradient.
+    public class ModernProgressBar : Control
+    {
+        private int currentValue;
+        private int maximumValue = 100;
+        public Color TrackColor = Color.Gainsboro;
+        public Color BarColor = Color.RoyalBlue;
+        public int CornerRadius = 4;
+
+        public ModernProgressBar()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        public int Value
+        {
+            get { return currentValue; }
+            set
+            {
+                int clamped = Math.Max(0, Math.Min(maximumValue, value));
+                if (clamped != currentValue) { currentValue = clamped; Invalidate(); }
+            }
+        }
+
+        public int Maximum
+        {
+            get { return maximumValue; }
+            set
+            {
+                maximumValue = Math.Max(1, value);
+                if (currentValue > maximumValue) currentValue = maximumValue;
+                Invalidate();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : SystemColors.Control);
+            Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath track = RoundedGeometry.Rect(bounds, CornerRadius))
+            using (SolidBrush trackBrush = new SolidBrush(TrackColor))
+            {
+                g.FillPath(trackBrush, track);
+            }
+            if (maximumValue <= 0 || currentValue <= 0) return;
+            int width = (int)Math.Round((double)bounds.Width * currentValue / maximumValue);
+            if (width < 1) width = 1;
+            Rectangle filled = new Rectangle(bounds.X, bounds.Y, Math.Min(bounds.Width, width), bounds.Height);
+            using (GraphicsPath fill = RoundedGeometry.Rect(filled, CornerRadius))
+            using (SolidBrush fillBrush = new SolidBrush(BarColor))
+            {
+                g.FillPath(fillBrush, fill);
+            }
+        }
+    }
+
+    // Panel that draws a rounded border; the drop zone uses it for its outline.
+    public class RoundedPanel : Panel
+    {
+        public int CornerRadius = 8;
+        public Color BorderColor = Color.Gray;
+        public int BorderThickness = 1;
+        public bool Dashed = false;
+
+        public RoundedPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (BorderThickness <= 0) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = RoundedGeometry.Rect(bounds, CornerRadius))
+            using (Pen pen = new Pen(BorderColor, BorderThickness))
+            {
+                pen.Alignment = PenAlignment.Inset;
+                if (Dashed) pen.DashStyle = DashStyle.Dash;
+                g.DrawPath(pen, path);
+            }
         }
     }
 }
@@ -505,52 +731,60 @@ function New-Rgb { param([int]$R, [int]$G, [int]$B) [System.Drawing.Color]::From
 
 $script:Theme = if ($script:IsDark) {
     @{
-        Background  = New-Rgb 32 32 32
-        Foreground  = New-Rgb 240 240 240
-        ControlBack = New-Rgb 45 45 48
-        ControlFore = New-Rgb 240 240 240
-        Border      = New-Rgb 70 70 74
-        HeaderBack  = New-Rgb 55 55 58
-        HeaderLine  = New-Rgb 80 80 84
-        Subtle      = New-Rgb 160 160 160
-        UnchangedBg = New-Rgb 58 48 40
-        UnchangedFg = New-Rgb 225 190 150
-        SuccessBg   = New-Rgb 36 60 40
-        SuccessFg   = New-Rgb 170 235 175
-        ErrorBg     = New-Rgb 70 38 38
-        ErrorFg     = New-Rgb 255 170 170
-        ConflictBg  = New-Rgb 66 56 26
-        ConflictFg  = New-Rgb 255 225 140
-        EditedBg    = New-Rgb 36 50 66
-        EditedFg    = New-Rgb 170 205 255
+        Background     = New-Rgb 23 24 27
+        Surface        = New-Rgb 32 34 38
+        Foreground     = New-Rgb 230 232 235
+        Subtle         = New-Rgb 155 161 168
+        Border         = New-Rgb 52 55 61
+        ControlBack    = New-Rgb 32 34 38
+        ControlFore    = New-Rgb 230 232 235
+        InputBorder    = New-Rgb 60 64 71
+        HeaderBack     = New-Rgb 38 40 45
+        HeaderLine     = New-Rgb 52 55 61
+        HoverSurface   = New-Rgb 45 48 54
+        PressedSurface = New-Rgb 54 58 65
+        UnchangedBg    = New-Rgb 58 47 34
+        UnchangedFg    = New-Rgb 240 196 138
+        SuccessBg      = New-Rgb 30 58 39
+        SuccessFg      = New-Rgb 140 224 163
+        ErrorBg        = New-Rgb 65 33 36
+        ErrorFg        = New-Rgb 255 158 158
+        ConflictBg     = New-Rgb 61 52 24
+        ConflictFg     = New-Rgb 255 214 107
+        EditedBg       = New-Rgb 30 47 72
+        EditedFg       = New-Rgb 169 200 255
     }
 } else {
     @{
-        Background  = New-Rgb 245 245 245
-        Foreground  = New-Rgb 30 30 30
-        ControlBack = [System.Drawing.Color]::White
-        ControlFore = [System.Drawing.Color]::Black
-        Border      = New-Rgb 200 200 200
-        HeaderBack  = New-Rgb 235 235 235
-        HeaderLine  = New-Rgb 200 200 200
-        Subtle      = New-Rgb 100 100 100
-        UnchangedBg = New-Rgb 255 241 228
-        UnchangedFg = New-Rgb 140 80 10
-        SuccessBg   = New-Rgb 226 246 228
-        SuccessFg   = New-Rgb 20 100 35
-        ErrorBg     = New-Rgb 253 226 226
-        ErrorFg     = New-Rgb 150 25 25
-        ConflictBg  = New-Rgb 253 245 205
-        ConflictFg  = New-Rgb 130 100 0
-        EditedBg    = New-Rgb 226 238 253
-        EditedFg    = New-Rgb 20 70 140
+        Background     = New-Rgb 245 246 248
+        Surface        = [System.Drawing.Color]::White
+        Foreground     = New-Rgb 31 35 40
+        Subtle         = New-Rgb 102 112 133
+        Border         = New-Rgb 216 220 226
+        ControlBack    = [System.Drawing.Color]::White
+        ControlFore    = New-Rgb 31 35 40
+        InputBorder    = New-Rgb 201 206 214
+        HeaderBack     = New-Rgb 240 242 245
+        HeaderLine     = New-Rgb 216 220 226
+        HoverSurface   = New-Rgb 234 237 241
+        PressedSurface = New-Rgb 223 227 233
+        UnchangedBg    = New-Rgb 255 246 229
+        UnchangedFg    = New-Rgb 154 91 0
+        SuccessBg      = New-Rgb 231 246 236
+        SuccessFg      = New-Rgb 20 114 47
+        ErrorBg        = New-Rgb 253 236 236
+        ErrorFg        = New-Rgb 180 35 24
+        ConflictBg     = New-Rgb 255 247 214
+        ConflictFg     = New-Rgb 138 97 0
+        EditedBg       = New-Rgb 232 241 255
+        EditedFg       = New-Rgb 29 79 191
     }
 }
 
-$script:AccentPrimary = New-Rgb 0 120 215
-$script:AccentApply   = New-Rgb 16 124 65
-$script:AccentUndo    = New-Rgb 176 42 55
-$script:AccentNeutral = if ($script:IsDark) { New-Rgb 68 68 72 } else { New-Rgb 225 225 225 }
+$script:AccentPrimary = if ($script:IsDark) { New-Rgb 59 130 246 } else { New-Rgb 37 99 235 }
+$script:AccentApply   = if ($script:IsDark) { New-Rgb 34 156 78 }  else { New-Rgb 21 128 61 }
+$script:AccentUndo    = if ($script:IsDark) { New-Rgb 220 68 68 }  else { New-Rgb 200 40 40 }
+$script:AccentNeutral = $script:Theme.Surface
 
 #endregion
 
@@ -561,65 +795,136 @@ $script:LangMap = [ordered]@{
     'Auto-Detect'           = 'auto'
     'Afrikaans'             = 'af'
     'Albanian'              = 'sq'
+    'Amharic'               = 'am'
     'Arabic'                = 'ar'
     'Armenian'              = 'hy'
+    'Assamese'              = 'as'
+    'Aymara'                = 'ay'
     'Azerbaijani'           = 'az'
+    'Bambara'               = 'bm'
+    'Basque'                = 'eu'
     'Belarusian'            = 'be'
     'Bengali'               = 'bn'
+    'Bhojpuri'              = 'bho'
     'Bosnian'               = 'bs'
     'Bulgarian'             = 'bg'
     'Catalan'               = 'ca'
+    'Cebuano'               = 'ceb'
+    'Chichewa'              = 'ny'
     'Chinese (Simplified)'  = 'zh-CN'
     'Chinese (Traditional)' = 'zh-TW'
+    'Corsican'              = 'co'
     'Croatian'              = 'hr'
     'Czech'                 = 'cs'
     'Danish'                = 'da'
+    'Dhivehi'               = 'dv'
+    'Dogri'                 = 'doi'
     'Dutch'                 = 'nl'
     'English'               = 'en'
+    'Esperanto'             = 'eo'
     'Estonian'              = 'et'
+    'Ewe'                   = 'ee'
     'Filipino'              = 'tl'
     'Finnish'               = 'fi'
     'French'                = 'fr'
+    'Frisian'               = 'fy'
+    'Galician'              = 'gl'
     'Georgian'              = 'ka'
     'German'                = 'de'
     'Greek'                 = 'el'
+    'Guarani'               = 'gn'
+    'Gujarati'              = 'gu'
+    'Haitian Creole'        = 'ht'
+    'Hausa'                 = 'ha'
+    'Hawaiian'              = 'haw'
     'Hebrew'                = 'iw'
     'Hindi'                 = 'hi'
+    'Hmong'                 = 'hmn'
     'Hungarian'             = 'hu'
     'Icelandic'             = 'is'
+    'Igbo'                  = 'ig'
+    'Ilocano'               = 'ilo'
     'Indonesian'            = 'id'
+    'Irish'                 = 'ga'
     'Italian'               = 'it'
     'Japanese'              = 'ja'
+    'Javanese'              = 'jv'
+    'Kannada'               = 'kn'
     'Kazakh'                = 'kk'
     'Khmer'                 = 'km'
+    'Kinyarwanda'           = 'rw'
+    'Konkani'               = 'gom'
     'Korean'                = 'ko'
+    'Krio'                  = 'kri'
+    'Kurdish (Sorani)'      = 'ckb'
+    'Kyrgyz'                = 'ky'
+    'Lao'                   = 'lo'
+    'Latin'                 = 'la'
     'Latvian'               = 'lv'
+    'Lingala'               = 'ln'
     'Lithuanian'            = 'lt'
+    'Luganda'               = 'lg'
+    'Luxembourgish'         = 'lb'
     'Macedonian'            = 'mk'
+    'Maithili'              = 'mai'
+    'Malagasy'              = 'mg'
     'Malay'                 = 'ms'
+    'Malayalam'             = 'ml'
+    'Maltese'               = 'mt'
+    'Maori'                 = 'mi'
+    'Marathi'               = 'mr'
+    'Meiteilon (Manipuri)'  = 'mni-Mtei'
+    'Mizo'                  = 'lus'
     'Mongolian'             = 'mn'
+    'Myanmar (Burmese)'     = 'my'
     'Nepali'                = 'ne'
     'Norwegian'             = 'no'
+    'Odia (Oriya)'          = 'or'
+    'Oromo'                 = 'om'
+    'Pashto'                = 'ps'
     'Persian'               = 'fa'
     'Polish'                = 'pl'
     'Portuguese'            = 'pt'
+    'Punjabi'               = 'pa'
+    'Quechua'               = 'qu'
     'Romanian'              = 'ro'
     'Russian'               = 'ru'
+    'Samoan'                = 'sm'
+    'Sanskrit'              = 'sa'
+    'Scots Gaelic'          = 'gd'
+    'Sepedi'                = 'nso'
     'Serbian'               = 'sr'
+    'Sesotho'               = 'st'
+    'Shona'                 = 'sn'
+    'Sindhi'                = 'sd'
     'Sinhala'               = 'si'
     'Slovak'                = 'sk'
     'Slovenian'             = 'sl'
+    'Somali'                = 'so'
     'Spanish'               = 'es'
+    'Sundanese'             = 'su'
     'Swahili'               = 'sw'
     'Swedish'               = 'sv'
+    'Tajik'                 = 'tg'
     'Tamil'                 = 'ta'
+    'Tatar'                 = 'tt'
     'Telugu'                = 'te'
     'Thai'                  = 'th'
+    'Tigrinya'              = 'ti'
+    'Tsonga'                = 'ts'
     'Turkish'               = 'tr'
+    'Turkmen'               = 'tk'
+    'Twi'                   = 'ak'
+    'Uyghur'                = 'ug'
     'Ukrainian'             = 'uk'
     'Urdu'                  = 'ur'
     'Uzbek'                 = 'uz'
     'Vietnamese'            = 'vi'
+    'Welsh'                 = 'cy'
+    'Xhosa'                 = 'xh'
+    'Yiddish'               = 'yi'
+    'Yoruba'                = 'yo'
+    'Zulu'                  = 'zu'
 }
 
 $script:CodeToName = @{}
@@ -676,24 +981,23 @@ $script:DefaultSettings = [ordered]@{
     DelayMs           = 200
     MaxNameLength     = 120
     MaxDepth          = 0
-    ParallelRequests  = 1
     IncludeFiles      = $true
     IncludeFolders    = $true
     Recurse           = $true
     IncludeHidden     = $false
     SkipIfTargetLang  = $true
     HideUnchanged     = $false
-    UiMode            = 'Simple'
     WriteCsvLog       = $true
     ProtectTags       = $true
-    Transliteration   = 'Off'
     AutoSuffix        = $true
+    BatchRequests     = $true
+    Offline           = $false
     GlossaryFile      = ''
     LastFolder        = ''
     RecentFolders     = @()
     ColumnWidths      = @()
-    WindowWidth       = 860
-    WindowHeight      = 900
+    WindowWidth       = 960
+    WindowHeight      = 780
 }
 
 function Import-Settings {
@@ -711,10 +1015,12 @@ function Import-Settings {
         Write-Warning "Could not read settings, using defaults: $($_.Exception.Message)"
     }
     # Guard against values a future/older version might have written.
-    $allowedModes = @('Off', 'Append', 'Replace')
-    if ($allowedModes -notcontains [string]$settings.Transliteration) { $settings.Transliteration = 'Off' }
-    if (@('Simple', 'Advanced') -notcontains [string]$settings.UiMode) { $settings.UiMode = 'Simple' }
     if ([int]$settings.MaxDepth -lt 0) { $settings.MaxDepth = 0 }
+    if ([int]$settings.MaxNameLength -lt 20) { $settings.MaxNameLength = 20 }
+    if ([int]$settings.MaxNameLength -gt 240) { $settings.MaxNameLength = 240 }
+    if ([int]$settings.WindowWidth -lt 640) { $settings.WindowWidth = 960 }
+    if ([int]$settings.WindowHeight -lt 480) { $settings.WindowHeight = 780 }
+    if ([int]$settings.DelayMs -lt 0) { $settings.DelayMs = 0 }
     return $settings
 }
 
@@ -771,7 +1077,9 @@ function Export-TranslationCache {
     try {
         if (-not $Cache -or $Cache.Count -eq 0) { return }
         Initialize-DataDir
-        $snapshot = [ordered]@{}
+        # OrderedDictionary with ordinal keys: [ordered]@{} uses the culture
+        # comparer and would merge "cafe" / NFD and case-different entries.
+        $snapshot = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
         $count = 0
         foreach ($key in @($Cache.Keys)) {
             if ($count -ge $script:MaxCacheEntries) { break }
@@ -785,9 +1093,167 @@ function Export-TranslationCache {
     }
 }
 
-# Glossary: a plain CSV the user can edit in Excel. Forgiving parser: comma,
-# semicolon or tab separated, optional header, # comments, optional third
-# CaseSensitive column.
+# Glossary file helpers. The reader stays forgiving (comma, semicolon or tab;
+# optional header; # comments; optional CaseSensitive column) and understands
+# quoted fields, so the in-app editor can save phrases that contain commas,
+# semicolons or quotes without breaking the file. The same helpers are the
+# single source of truth for reading and writing the glossary.
+function Get-GlossaryDelimiter {
+    param([string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return ',' }
+    $inQuotes = $false
+    $hasTab = $false
+    $hasSemi = $false
+    foreach ($ch in $Line.ToCharArray()) {
+        if ($ch -eq '"') { $inQuotes = -not $inQuotes; continue }
+        if ($inQuotes) { continue }
+        if ($ch -eq "`t") { $hasTab = $true }
+        elseif ($ch -eq ';') { $hasSemi = $true }
+    }
+    if ($hasTab) { return "`t" }
+    if ($hasSemi) { return ';' }
+    return ','
+}
+
+function Split-GlossaryFields {
+    param([string]$Line, [char]$Delimiter = ',')
+    $fields = New-Object System.Collections.Generic.List[string]
+    $current = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $index = 0
+    while ($index -lt $Line.Length) {
+        $ch = $Line[$index]
+        if ($inQuotes) {
+            if ($ch -eq '"') {
+                if ($index + 1 -lt $Line.Length -and $Line[$index + 1] -eq '"') {
+                    [void]$current.Append('"')
+                    $index += 2
+                    continue
+                }
+                $inQuotes = $false
+                $index++
+                continue
+            }
+            [void]$current.Append($ch)
+            $index++
+            continue
+        }
+        if ($ch -eq '"' -and $current.ToString().Trim().Length -eq 0) {
+            [void]$current.Clear()
+            $inQuotes = $true
+            $index++
+            continue
+        }
+        if ($ch -eq $Delimiter) {
+            $fields.Add($current.ToString())
+            [void]$current.Clear()
+            $index++
+            continue
+        }
+        [void]$current.Append($ch)
+        $index++
+    }
+    $fields.Add($current.ToString())
+    return $fields.ToArray()
+}
+
+function Format-GlossaryField {
+    param([string]$Value)
+    $text = if ($null -eq $Value) { '' } else { [string]$Value }
+    $needsQuotes = ($text -match '[\",;\t\r\n]') -or $text.StartsWith('#') -or $text.StartsWith(' ')
+    if ($needsQuotes) { return '"' + $text.Replace('"', '""') + '"' }
+    return $text
+}
+
+function ConvertTo-GlossaryCsvLine {
+    param([string]$Source, [string]$Target, [bool]$CaseSensitive = $false)
+    $flag = if ($CaseSensitive) { 'true' } else { 'false' }
+    $left = Format-GlossaryField -Value ([string]$Source).Trim()
+    $right = Format-GlossaryField -Value ([string]$Target).Trim()
+    return ($left + ',' + $right + ',' + $flag)
+}
+
+function Get-GlossaryTemplateLines {
+    return @(
+        '# Laxi''s Filenames Translator glossary'
+        '#'
+        '# One term per line:  Source,Target[,CaseSensitive]'
+        '#   Source         text as it appears in the original name (a translated segment or a whole base)'
+        '#   Target         replacement text'
+        '#   CaseSensitive  optional: 1/true/yes to match case exactly'
+        '#'
+        '# Lines beginning with # are comments and are ignored.'
+        '# An exact match wins; other terms are substituted in the translated text.'
+        '# The file is reloaded before every preview. Help explains more.'
+        ''
+        '# Examples (remove the leading # to use):'
+        '# One Piece,One Piece,false'
+        '# Nakama,Crewmate,false'
+        '# Senpai,Senpai,true'
+    )
+}
+
+# Leading comments and blank lines from an existing glossary, kept when the
+# editor rewrites the term lines.
+function Get-GlossaryPreamble {
+    param([string]$Path)
+    $lines = New-Object System.Collections.Generic.List[string]
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $lines.ToArray() }
+        foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+            $trimmed = $line.Trim()
+            if ($trimmed.StartsWith('#')) { $lines.Add($line); continue }
+            if ([string]::IsNullOrWhiteSpace($trimmed)) { $lines.Add($line); continue }
+            break
+        }
+    } catch { }
+    return $lines.ToArray()
+}
+
+function Save-GlossaryTerms {
+    param([string]$Path, [object[]]$Terms, [string[]]$Preamble)
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($Preamble -and @($Preamble).Count -gt 0) {
+        foreach ($line in @($Preamble)) { $lines.Add([string]$line) }
+    } else {
+        foreach ($line in @(Get-GlossaryTemplateLines)) { $lines.Add([string]$line) }
+    }
+    if ($lines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($lines[$lines.Count - 1])) { $lines.Add('') }
+    foreach ($term in @($Terms)) {
+        if (-not $term) { continue }
+        $source = ([string]$term.Source).Trim()
+        $target = ([string]$term.Target).Trim()
+        if ([string]::IsNullOrEmpty($source) -or [string]::IsNullOrEmpty($target)) { continue }
+        $lines.Add((ConvertTo-GlossaryCsvLine -Source $source -Target $target -CaseSensitive ([bool]$term.CaseSensitive)))
+    }
+    Set-ContentAtomic -Path $Path -Content (($lines -join "`r`n") + "`r`n")
+}
+
+# Add or update one term in an array of term objects. Source matching ignores
+# case so "One Piece" and "one piece" cannot both claim the exact-match slot.
+function Merge-GlossaryTerm {
+    param([object[]]$Terms, [string]$Source, [string]$Target, [bool]$CaseSensitive = $false)
+    $cleanSource = ([string]$Source).Trim()
+    $cleanTarget = ([string]$Target).Trim()
+    if ([string]::IsNullOrEmpty($cleanSource) -or [string]::IsNullOrEmpty($cleanTarget)) { return $Terms }
+    $list = New-Object System.Collections.Generic.List[object]
+    $updated = $false
+    foreach ($term in @($Terms)) {
+        if (-not $term) { continue }
+        if ([string]::Equals(([string]$term.Source).Trim(), $cleanSource, [StringComparison]::OrdinalIgnoreCase)) {
+            $list.Add([pscustomobject]@{ Source = $cleanSource; Target = $cleanTarget; CaseSensitive = [bool]$CaseSensitive })
+            $updated = $true
+        } else {
+            $list.Add($term)
+        }
+    }
+    if (-not $updated) {
+        $list.Add([pscustomobject]@{ Source = $cleanSource; Target = $cleanTarget; CaseSensitive = [bool]$CaseSensitive })
+    }
+    return $list.ToArray()
+}
+
+# Glossary: a plain CSV the user can edit in Excel or through the in-app editor.
 function Import-Glossary {
     param([string]$Path = $script:GlossaryPath)
     $terms = New-Object System.Collections.Generic.List[object]
@@ -795,37 +1261,25 @@ function Import-Glossary {
         if ([string]::IsNullOrWhiteSpace($Path)) { return $terms.ToArray() }
         if (-not (Test-Path -LiteralPath $Path)) {
             Initialize-DataDir
-            $templateText = @(
-                '# Translate Names glossary'
-                '#'
-                '# One term per line:  Source,Target[,CaseSensitive]'
-                '#   Source         text as it appears in the original name (a translated segment or a whole base)'
-                '#   Target         replacement text'
-                '#   CaseSensitive  optional: 1/true/yes to match case exactly'
-                '#'
-                '# Lines beginning with # are comments and are ignored.'
-                '# An exact match wins; other terms are substituted in the translated text.'
-                '# The file is reloaded before every preview. The Help / Glossary window explains more.'
-                ''
-                '# Examples (remove the leading # to use):'
-                '# One Piece,One Piece,false'
-                '# Nakama,Crewmate,false'
-                '# Senpai,Senpai,true'
-            ) -join "`r`n"
+            $templateText = (@(Get-GlossaryTemplateLines) -join "`r`n") + "`r`n"
             Set-ContentAtomic -Path $Path -Content $templateText
             return $terms.ToArray()
         }
         $lineNumber = 0
+        $firstTerm = $true
         foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
             $lineNumber++
             $trimmed = $line.Trim()
             if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith('#')) { continue }
-            $delimiter = if ($line.Contains("`t")) { "`t" } elseif ($line.Contains(';')) { ';' } else { ',' }
-            $fields = $line.Split([char]$delimiter)
+            $delimiter = Get-GlossaryDelimiter -Line $line
+            $fields = @(Split-GlossaryFields -Line $line -Delimiter ([char]$delimiter))
             if ($fields.Count -lt 2) { continue }
-            $source = $fields[0].Trim().Trim('"')
-            $target = $fields[1].Trim().Trim('"')
-            if ($lineNumber -eq 1 -and ($source -match '^(?i)source$' -or $target -match '^(?i)target$|^(?i)to$')) { continue }
+            $source = $fields[0].Trim()
+            $target = $fields[1].Trim()
+            # The header row may follow comment lines, so check the first real
+            # row rather than physical line 1.
+            if ($firstTerm -and ($source -match '^(?i)source$' -or $target -match '^(?i)target$|^(?i)to$')) { continue }
+            $firstTerm = $false
             if ([string]::IsNullOrEmpty($source)) { continue }
             $caseSensitive = $false
             if ($fields.Count -ge 3) { $caseSensitive = ($fields[2].Trim() -match '^(?i:1|true|yes)$') }
@@ -1064,16 +1518,6 @@ function Get-RecasedName {
     return $cased
 }
 
-# Short label for the Include button: files and folders are independent, so
-# the caption has to say which combination is active.
-function Get-IncludeLabel {
-    param([bool]$Files, [bool]$Folders)
-    if ($Files -and $Folders) { return 'Files + folders' }
-    if ($Files) { return 'Files only' }
-    if ($Folders) { return 'Folders only' }
-    return 'Nothing included'
-}
-
 function Expand-NameTemplate {
     param(
         [string]$Template,
@@ -1165,42 +1609,67 @@ function Test-GlobMatch {
     try { return ($Name -like $Pattern) } catch { return $false }
 }
 
-function Test-HasNonLatinLetters {
-    param([string]$Text)
-    if ([string]::IsNullOrEmpty($Text)) { return $false }
-    return [regex]::IsMatch($Text, '[^\u0000-\u007F]')
-}
-
 # --- Provider response parsing (pure, so the self-test can feed fixtures) ----
 
 function ConvertFrom-GoogleResponse {
     param($Response)
     $text = ''
     $detected = $null
-    $romanized = ''
     if ($null -ne $Response -and $Response.Count -ge 1) {
         $chunks = @($Response[0])
         $parts = New-Object System.Collections.Generic.List[string]
         foreach ($chunk in $chunks) {
             if ($null -eq $chunk) { continue }
             if ($chunk.Count -ge 1 -and $null -ne $chunk[0]) { $parts.Add([string]$chunk[0]) }
-            if ($chunk.Count -ge 4 -and $null -eq $chunk[0] -and $null -ne $chunk[3]) { $romanized += [string]$chunk[3] }
         }
         $text = -join $parts
     }
     if ($null -ne $Response -and $Response.Count -ge 3 -and $Response[2]) { $detected = [string]$Response[2] }
-    return [pscustomobject]@{ Text = $text; Detected = $detected; Romanized = $romanized }
+    return [pscustomobject]@{ Text = $text; Detected = $detected }
 }
 
-function ConvertFrom-GoogleRomanization {
+# Google batch endpoint (translate_a/t) answers each q with [translation, detected].
+# A wrapper object avoids PowerShell unrolling a one-item result into a scalar.
+function ConvertFrom-GoogleBatchResponse {
     param($Response)
-    if ($null -eq $Response -or $Response.Count -lt 1) { return '' }
-    $roman = ''
-    foreach ($chunk in @($Response[0])) {
-        if ($null -eq $chunk) { continue }
-        if ($chunk.Count -ge 4 -and $null -ne $chunk[3]) { $roman += [string]$chunk[3] }
+    if ($null -eq $Response -or $Response -is [string]) { return $null }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @($Response)) {
+        if ($entry -is [string]) {
+            $items.Add([pscustomobject]@{ Text = $entry; Detected = $null })
+            continue
+        }
+        if ($entry -isnot [System.Array] -or $entry.Count -lt 1) { return $null }
+        $text = if ($null -ne $entry[0]) { [string]$entry[0] } else { '' }
+        $detected = $null
+        if ($entry.Count -ge 2 -and $null -ne $entry[1]) { $detected = [string]$entry[1] }
+        $items.Add([pscustomobject]@{ Text = $text; Detected = $detected })
     }
-    return $roman
+    return [pscustomobject]@{ Valid = $true; Items = $items.ToArray() }
+}
+
+# Split texts into batches that keep the GET URL short and the request count
+# low. Each chunk is wrapped so a one-chunk or one-item result is never unrolled.
+function Get-BatchTextChunks {
+    param([string[]]$Texts, [int]$MaxItems = 24, [int]$MaxEncodedLength = 2500)
+    if ($MaxItems -lt 1) { $MaxItems = 1 }
+    if ($MaxEncodedLength -lt 64) { $MaxEncodedLength = 64 }
+    $chunks = New-Object System.Collections.Generic.List[object]
+    $current = New-Object System.Collections.Generic.List[string]
+    $size = 0
+    foreach ($text in @($Texts)) {
+        if ([string]::IsNullOrEmpty($text)) { continue }
+        $encoded = [uri]::EscapeDataString($text).Length + 3
+        if ($current.Count -gt 0 -and ($current.Count -ge $MaxItems -or ($size + $encoded) -gt $MaxEncodedLength)) {
+            $chunks.Add([pscustomobject]@{ Texts = $current.ToArray() })
+            $current.Clear()
+            $size = 0
+        }
+        $current.Add($text)
+        $size += $encoded
+    }
+    if ($current.Count -gt 0) { $chunks.Add([pscustomobject]@{ Texts = $current.ToArray() }) }
+    return $chunks.ToArray()
 }
 
 function ConvertFrom-DeepLResponse {
@@ -1214,7 +1683,68 @@ function ConvertFrom-DeepLResponse {
             $detected = ([string]$first.detected_source_language).ToLowerInvariant()
         }
     }
-    return [pscustomobject]@{ Text = $text; Detected = $detected; Romanized = '' }
+    return [pscustomobject]@{ Text = $text; Detected = $detected }
+}
+
+# DeepL language codes differ from Google in a few places. Regional variants
+# are target-only: ZH-HANS/ZH-HANT and EN-US/PT-BR are targets, EN/PT/ZH are
+# sources. Tagalog (tl) is not silently mapped to Indonesian (id): an
+# unsupported language must fail clearly instead of translating the wrong one.
+function ConvertTo-DeepLCode {
+    param([string]$Code, [switch]$AsTarget)
+    if ([string]::IsNullOrWhiteSpace($Code) -or $Code -eq 'auto') { return $null }
+    $lower = $Code.ToLowerInvariant()
+    if ($lower -eq 'iw') { $lower = 'he' }
+    if ($lower -eq 'no') { $lower = 'nb' }
+    if ($lower -eq 'zh-cn' -or $lower -eq 'zh-tw') {
+        if ($AsTarget) {
+            if ($lower -eq 'zh-cn') { return 'ZH-HANS' }
+            return 'ZH-HANT'
+        }
+        return 'ZH'
+    }
+    if ($AsTarget) {
+        if ($lower -eq 'en') { return 'EN-US' }
+        if ($lower -eq 'pt') { return 'PT-BR' }
+    }
+    return $lower.ToUpperInvariant()
+}
+
+# HTTP statuses that will not fix themselves with retries.
+function Get-ProviderFatalMessage {
+    param([int]$Status)
+    switch ($Status) {
+        400 { return 'Provider rejected the request (HTTP 400). Check the source and target languages and the provider settings.' }
+        401 { return 'Authentication failed (HTTP 401). Check the API key.' }
+        403 { return 'Authentication failed (HTTP 403). Check the API key.' }
+        404 { return 'Provider endpoint not found (HTTP 404). Check the provider settings.' }
+        422 { return 'Provider rejected the request (HTTP 422). Check the source and target languages and the provider settings.' }
+        456 { return 'Translation quota exceeded (HTTP 456). Check the provider plan or switch provider.' }
+    }
+    return ''
+}
+
+# Swap source and target. Auto-Detect has no language code to swap into the
+# target slot, so the last explicit source is used as the new target instead.
+function Get-SwappedLanguages {
+    param([string]$Source, [string]$Target, [string]$FallbackSource = '')
+    if ([string]::IsNullOrWhiteSpace($Target) -or $Target -eq 'Auto-Detect') {
+        return [pscustomobject]@{ Ok = $false; Source = $Source; Target = $Target; Message = 'Pick a real target language before swapping.' }
+    }
+    if ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'Auto-Detect') {
+        $candidate = [string]$FallbackSource
+        if ([string]::IsNullOrWhiteSpace($candidate) -or $candidate -eq 'Auto-Detect') {
+            return [pscustomobject]@{ Ok = $false; Source = $Source; Target = $Target; Message = 'Pick a source language first, then Swap can trade it with the target.' }
+        }
+        if ($candidate -ieq $Target) {
+            return [pscustomobject]@{ Ok = $false; Source = $Source; Target = $Target; Message = 'Pick a source language different from the target, then swap.' }
+        }
+        return [pscustomobject]@{ Ok = $true; Source = $Target; Target = $candidate; Message = '' }
+    }
+    if ($Source -ieq $Target) {
+        return [pscustomobject]@{ Ok = $false; Source = $Source; Target = $Target; Message = 'Source and target are already the same language.' }
+    }
+    return [pscustomobject]@{ Ok = $true; Source = $Target; Target = $Source; Message = '' }
 }
 
 # --- Name segmentation -------------------------------------------------------
@@ -1563,29 +2093,6 @@ function Invoke-EntryRename {
     }
 }
 
-function Resolve-TargetPath {
-    param(
-        [string]$Directory,
-        [string]$DesiredName,
-        [string]$SourcePath
-    )
-
-    $candidate = Join-Path $Directory $DesiredName
-    if ([string]::Equals($candidate, $SourcePath, [StringComparison]::OrdinalIgnoreCase)) { return $candidate }
-    if (-not (Test-PathExists $candidate)) { return $candidate }
-
-    $stem = [System.IO.Path]::GetFileNameWithoutExtension($DesiredName)
-    $ext  = [System.IO.Path]::GetExtension($DesiredName)
-    if ([string]::IsNullOrEmpty($stem)) { $stem = $DesiredName; $ext = '' }
-
-    for ($n = 1; $n -le 999; $n++) {
-        $candidate = Join-Path $Directory ('{0} ({1}){2}' -f $stem, $n, $ext)
-        if ([string]::Equals($candidate, $SourcePath, [StringComparison]::OrdinalIgnoreCase)) { return $candidate }
-        if (-not (Test-PathExists $candidate)) { return $candidate }
-    }
-    return $null
-}
-
 # Journal first, then move: a crash after the record append is undoable, and a
 # failed move is neutralised with a cancel record so undo never chases it.
 function Invoke-PlannedRename {
@@ -1675,18 +2182,80 @@ function New-ThrottleJitter {
     return [int](Get-Random -Minimum 0 -Maximum ($span + 1))
 }
 
-# HTTP 429/503, HTML instead of JSON, "unusual traffic" and empty responses all
-# mean the same thing for our purposes: slow down, do not count it as a normal
-# translation failure.
+# Transient slowdowns (503, empty or malformed payloads) keep the backoff
+# ladder so a short hiccup is waited out. HTTP 429 and Google's "Sorry..." /
+# unusual-traffic page are hard blocks: Get-ThrottleFatalMessage turns those
+# into a stop with next steps instead of a long sleep.
 function Test-ThrottleSignal {
     param([int]$Status, [string]$Message)
-    if ($Status -eq 429 -or $Status -eq 503) { return $true }
+    if ($Status -eq 503) { return $true }
     if ([string]::IsNullOrEmpty($Message)) { return $false }
     return [bool]($Message -match 'unusual traffic|throttl|rate.?limit|captcha|HTML instead|Empty translation returned|Unexpected provider response')
+}
+
+# HTTP 429 and Google's "Sorry..." / unusual-traffic page mean the network is
+# blocked, not briefly busy. Sleeping through the 60 s / 2 min / 3 min ladder
+# leaves the user staring at a stalled scan, so these stop it at once with
+# steps that can help. Other transient signals keep the backoff ladder.
+function Get-ThrottleFatalMessage {
+    param([int]$Status, [string]$Message)
+    $text = [string]$Message
+    if ($Status -eq 429) {
+        return 'The translation provider is throttling this network (HTTP 429). Wait before retrying, raise "Request delay ms", turn on Offline (cached names only), or switch provider. Cached results are kept.'
+    }
+    if ($text -and ($text -match 'unusual traffic|Too Many Requests|Sorry\.\.\.|\(429\)|HTML instead of JSON|HTML or an unexpected payload')) {
+        return 'The translation provider returned a throttling page ("Sorry...") instead of translations. Wait before retrying, raise "Request delay ms", turn on Offline (cached names only), or switch provider. Cached results are kept.'
+    }
+    return ''
+}
+
+# A Google throttle stop is worth offering the browser test: translating one
+# word on translate.google.com from the same network often clears the block.
+function Test-GoogleThrottleStop {
+    param([string]$Provider, [string]$Message)
+    if ($Provider -ne 'Google' -or [string]::IsNullOrWhiteSpace($Message)) { return $false }
+    return [bool]($Message -match 'throttl|stayed busy')
 }
 '@
 
 . ([scriptblock]::Create($script:HelperSource))
+
+# Browser helper for Google throttles. The URL carries the language pair that
+# is selected in the window, so the page opens ready to translate.
+function Get-GoogleTranslateUrl {
+    param([string]$SourceName = 'Auto-Detect', [string]$TargetName = 'English')
+    $from = if ($script:LangMap.Contains($SourceName)) { [string]$script:LangMap[$SourceName] } else { 'auto' }
+    $to = if ($script:LangMap.Contains($TargetName)) { [string]$script:LangMap[$TargetName] } else { 'en' }
+    if ($from -ne 'auto' -and $from -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$') { $from = 'auto' }
+    if ($to -eq 'auto' -or $to -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$') { $to = 'en' }
+    return 'https://translate.google.com/?sl={0}&tl={1}&op=translate' -f $from, $to
+}
+
+# Smoke automation logs the URL instead of launching the user's browser.
+function Open-WebUrl {
+    param([string]$Url)
+    $urlLog = [string]$env:TRANSLATENAMES_SMOKE_URL_LOG
+    if ($urlLog) {
+        [System.IO.File]::AppendAllText($urlLog, $Url + [Environment]::NewLine)
+        return $true
+    }
+    if ($env:TRANSLATENAMES_SMOKE_APPLY -or $env:TRANSLATENAMES_SMOKE_SETTINGS) { return $false }
+    try {
+        Start-Process -FilePath $Url
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Open-GoogleTranslate {
+    $url = Get-GoogleTranslateUrl -SourceName ([string]$cmbSource.SelectedItem) -TargetName ([string]$cmbTarget.SelectedItem)
+    $opened = Open-WebUrl -Url $url
+    if (-not $opened -and -not $env:TRANSLATENAMES_SMOKE_URL_LOG -and -not $env:TRANSLATENAMES_SMOKE_APPLY -and -not $env:TRANSLATENAMES_SMOKE_SETTINGS) {
+        [void](Show-Message -Text ('Could not open your browser. Open this address yourself:' + [Environment]::NewLine + [Environment]::NewLine + $url) -Title $script:AppName -Icon 'Warning')
+    }
+    return $opened
+}
 
 #endregion
 
@@ -1781,7 +2350,7 @@ $script:ScanWorker = {
             $decision = Get-ThrottleDecision -ThrottleCount $count
             if ($decision.Fatal) {
                 if (-not $Ctx.FatalError) {
-                    $Ctx.FatalError = 'Translation provider is throttling this network (4 events in 2 minutes). Cached results are kept; retry later or switch provider.'
+                    $Ctx.FatalError = 'Translation provider stayed busy (4 slowdowns in 2 minutes). Cached results are kept; retry later, raise "Request delay ms", or switch provider.'
                 }
             } else {
                 $jitter = New-ThrottleJitter -DelayMs $decision.DelayMs
@@ -1791,10 +2360,10 @@ $script:ScanWorker = {
             }
         } finally { Exit-CtxLock }
         if ($decision.Fatal) {
-            Publish-Message @{ Kind = 'Warn'; Text = 'Provider throttled 4 times; stopping to avoid a longer block. Cached results are kept.' }
+            Publish-Message @{ Kind = 'Warn'; Text = 'Provider stayed busy 4 times; stopping to avoid a longer wait. Cached results are kept.' }
         } else {
             $seconds = [int][Math]::Round($decision.DelayMs / 1000)
-            Publish-Message @{ Kind = 'Status'; Text = ("Provider throttled; pausing about {0}s (event {1}/3)." -f $seconds, $count) }
+            Publish-Message @{ Kind = 'Status'; Text = ("Provider busy; pausing about {0}s (retry {1}/3)." -f $seconds, $count) }
         }
         return $decision
     }
@@ -1815,29 +2384,32 @@ $script:ScanWorker = {
         } finally { Exit-CtxLock }
     }
 
+    function Get-ErrorHttpStatus {
+        param($ErrorRecord)
+        try {
+            if ($ErrorRecord -and $ErrorRecord.Exception -and $ErrorRecord.Exception.PSObject.Properties['Response'] -and $ErrorRecord.Exception.Response) {
+                return [int]$ErrorRecord.Exception.Response.StatusCode
+            }
+        } catch { }
+        return 0
+    }
+
     function Get-DeepLCode {
         param([string]$Code, [switch]$AsTarget)
-        if ([string]::IsNullOrWhiteSpace($Code) -or $Code -eq 'auto') { return $null }
-        $overrides = @{
-            'zh-CN' = 'ZH'; 'zh-TW' = 'ZH'; 'no' = 'NB'; 'iw' = 'HE'; 'tl' = 'ID'
-        }
-        if ($overrides.ContainsKey($Code)) { return $overrides[$Code] }
-        $upper = $Code.ToUpperInvariant()
-        if ($AsTarget) {
-            if ($upper -eq 'EN') { return 'EN-US' }
-            if ($upper -eq 'PT') { return 'PT-BR' }
-        }
-        return $upper
+        return (ConvertTo-DeepLCode -Code $Code -AsTarget:$AsTarget)
     }
 
     function Invoke-GoogleTranslate {
         param([string]$Text, [string]$From, [string]$To, [int]$TimeoutSec)
 
-        $url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl={0}&tl={1}&dt=t&dt=rm&q={2}' -f `
+        $url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl={0}&tl={1}&dt=t&q={2}' -f `
             [uri]::EscapeDataString($From), [uri]::EscapeDataString($To), [uri]::EscapeDataString($Text)
 
         if ($env:TRANSLATENAMES_TEST_THROTTLE) {
             throw 'Provider returned HTML instead of JSON (throttled). [test harness]'
+        }
+        if ($env:TRANSLATENAMES_TEST_NETFAIL) {
+            throw 'Unable to connect to the remote server. [test harness]'
         }
 
         $response = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec $TimeoutSec `
@@ -1851,22 +2423,16 @@ $script:ScanWorker = {
 
         $parsed = ConvertFrom-GoogleResponse -Response $response
         $detected = if ([string]::IsNullOrWhiteSpace($parsed.Detected)) { $From } else { $parsed.Detected }
-        return [pscustomobject]@{ Text = $parsed.Text; Detected = $detected; Romanized = $parsed.Romanized }
-    }
-
-    function Invoke-GoogleRomanize {
-        param([string]$Text, [string]$From, [int]$TimeoutSec)
-        $url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl={0}&tl=en&dt=rm&q={1}' -f `
-            [uri]::EscapeDataString($From), [uri]::EscapeDataString($Text)
-        $response = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec $TimeoutSec `
-            -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
-        return (ConvertFrom-GoogleRomanization -Response $response)
+        return [pscustomobject]@{ Text = $parsed.Text; Detected = $detected }
     }
 
     function Invoke-DeepLTranslate {
         param([string]$Text, [string]$From, [string]$To, [string]$ApiKey, [int]$TimeoutSec)
 
         if ([string]::IsNullOrWhiteSpace($ApiKey)) { throw 'DeepL API key is empty.' }
+        if ($env:TRANSLATENAMES_TEST_NETFAIL) {
+            throw 'Unable to connect to the remote server. [test harness]'
+        }
 
         $endpoint = if ($ApiKey.Trim() -match ':fx$') {
             'https://api-free.deepl.com/v2/translate'
@@ -1874,8 +2440,8 @@ $script:ScanWorker = {
             'https://api.deepl.com/v2/translate'
         }
 
-        $payload = @{ text = @($Text); target_lang = (Get-DeepLCode -Code $To -AsTarget) }
-        $sourceCode = Get-DeepLCode -Code $From
+        $payload = @{ text = @($Text); target_lang = (ConvertTo-DeepLCode -Code $To -AsTarget) }
+        $sourceCode = ConvertTo-DeepLCode -Code $From
         if ($sourceCode) { $payload['source_lang'] = $sourceCode }
 
         $body = [System.Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 3 -Compress))
@@ -1888,29 +2454,109 @@ $script:ScanWorker = {
 
         $parsed = ConvertFrom-DeepLResponse -Response $response
         $detected = if ([string]::IsNullOrWhiteSpace($parsed.Detected)) { $From } else { $parsed.Detected }
-        return [pscustomobject]@{ Text = $parsed.Text; Detected = $detected; Romanized = '' }
+        return [pscustomobject]@{ Text = $parsed.Text; Detected = $detected }
     }
 
-    # Romanisation (Google only). Cached under its own key namespace.
-    function Get-Romanization {
-        param([string]$Text)
-        if ([string]::IsNullOrWhiteSpace($Text) -or $Ctx.Provider -ne 'Google') { return '' }
-        $key = 'rm|{0}|{1}' -f $Ctx.From, $Text
-        if ($Ctx.Cache.ContainsKey($key)) { return ([string]$Ctx.Cache[$key].Text).Trim().TrimEnd('.') }
-        try {
+    # --- Google batch transport --------------------------------------------
+    # translate_a/t takes repeated q parameters and answers one [text, detected]
+    # pair per q. Batching cuts a large scan from one request per name to one
+    # request per ~24 names. Any failure turns batching off for this scan so the
+    # single path below keeps its retry, backoff and breaker behaviour.
+
+    function Invoke-GoogleBatchTranslate {
+        param([string[]]$Texts, [string]$From, [string]$To, [int]$TimeoutSec)
+
+        $pairs = New-Object System.Collections.Generic.List[string]
+        foreach ($text in @($Texts)) {
+            $pairs.Add('q=' + [uri]::EscapeDataString([string]$text))
+        }
+        $url = 'https://translate.googleapis.com/translate_a/t?client=gtx&sl={0}&tl={1}&{2}' -f `
+            [uri]::EscapeDataString($From), [uri]::EscapeDataString($To), ($pairs -join '&')
+        $response = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec $TimeoutSec `
+            -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+
+        if ($response -is [string] -or $null -eq $response -or $response -isnot [System.Array]) {
+            throw 'Provider returned HTML or an unexpected payload (throttled).'
+        }
+        $parsed = ConvertFrom-GoogleBatchResponse -Response $response
+        if ($null -eq $parsed -or -not $parsed.Valid) {
+            throw 'Unexpected provider response.'
+        }
+        return @($parsed.Items)
+    }
+
+    function Test-BatchTransport {
+        if ($Ctx.Provider -ne 'Google' -or -not $Ctx.BatchRequests) { return $false }
+        if ($Ctx.NoNetwork -or $Ctx.ListOnly) { return $false }
+        if ($Ctx.BatchDisabled) { return $false }
+        if ($env:TRANSLATENAMES_TEST_THROTTLE -or $env:TRANSLATENAMES_TEST_NETFAIL -or $env:TRANSLATENAMES_TEST_NO_BATCH) { return $false }
+        return $true
+    }
+
+    function Invoke-GoogleBatchPrefetch {
+        param([object[]]$Candidates)
+        if (-not (Test-BatchTransport)) { return }
+
+        $pending = New-Object System.Collections.Generic.List[string]
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($candidate in @($Candidates)) {
+            $base = [string]$candidate.Base
+            if ([string]::IsNullOrEmpty($base) -or -not [regex]::IsMatch($base, '\p{L}')) { continue }
+            foreach ($segment in @(Get-NameSegments -Name $base -ProtectTags ([bool]$Ctx.ProtectTags))) {
+                if ($segment.Protected -or -not [regex]::IsMatch([string]$segment.Text, '\p{L}')) { continue }
+                $raw = [string]$segment.Text
+                $core = $raw
+                if ($raw -match '^(\s*)(.*?)(\s*)$') { $core = $Matches[2] }
+                if ([string]::IsNullOrWhiteSpace($core)) { continue }
+                if ($null -ne (Find-GlossaryTerm -Text $core -Glossary $Ctx.Glossary)) { continue }
+                $cacheKey = '{0}|{1}|{2}|{3}' -f $Ctx.Provider, $Ctx.From, $Ctx.To, $core
+                if ($Ctx.Cache.ContainsKey($cacheKey)) { continue }
+                if (-not $seen.Add($core)) { continue }
+                $pending.Add($core)
+            }
+        }
+        if ($pending.Count -eq 0) { return }
+
+        foreach ($chunk in @(Get-BatchTextChunks -Texts $pending.ToArray() -MaxItems 24 -MaxEncodedLength 2500)) {
+            if ($Ctx.Cancel -or $Ctx.FatalError) { return }
             Wait-ThrottleGate
             Wait-RequestSlot
-            if ($Ctx.Cancel -or $Ctx.FatalError) { return '' }
-            $roman = Invoke-GoogleRomanize -Text $Text -From $Ctx.From -TimeoutSec 15
-            if ($Ctx.Cache.ContainsKey($key)) { return ([string]$Ctx.Cache[$key].Text) }
-            $Ctx.Cache[$key] = [pscustomobject]@{ Text = $roman; Detected = '' }
-            Record-RequestSuccess
-            return $roman.Trim().TrimEnd('.')
-        } catch {
-            if (Test-ThrottleSignal -Status 0 -Message $_.Exception.Message) {
-                [void](Register-ThrottleEvent -Reason $_.Exception.Message)
+            if ($Ctx.Cancel -or $Ctx.FatalError) { return }
+            try {
+                $texts = @($chunk.Texts)
+                $results = @(Invoke-GoogleBatchTranslate -Texts $texts -From $Ctx.From -To $Ctx.To -TimeoutSec 20)
+                if ($results.Count -ne $texts.Count) {
+                    $Ctx.BatchDisabled = $true
+                    return
+                }
+                $stored = 0
+                for ($i = 0; $i -lt $texts.Count; $i++) {
+                    $result = $results[$i]
+                    if ($null -eq $result -or [string]::IsNullOrWhiteSpace([string]$result.Text)) { continue }
+                    $detected = [string]$result.Detected
+                    if ([string]::IsNullOrWhiteSpace($detected)) {
+                        $detected = if ($Ctx.From -eq 'auto') { '' } else { [string]$Ctx.From }
+                    }
+                    $cacheKey = '{0}|{1}|{2}|{3}' -f $Ctx.Provider, $Ctx.From, $Ctx.To, $texts[$i]
+                    $Ctx.Cache[$cacheKey] = [pscustomobject]@{ Text = [string]$result.Text; Detected = $detected }
+                    $stored++
+                }
+                if ($stored -gt 0) {
+                    Record-RequestSuccess
+                    Enter-CtxLock
+                    try { $Ctx.ConsecutiveFailures = 0 } finally { Exit-CtxLock }
+                }
+            } catch {
+                $status = Get-ErrorHttpStatus -ErrorRecord $_
+                $throttleFatal = Get-ThrottleFatalMessage -Status $status -Message $_.Exception.Message
+                if ($throttleFatal) {
+                    Enter-CtxLock
+                    try { if (-not $Ctx.FatalError) { $Ctx.FatalError = $throttleFatal } } finally { Exit-CtxLock }
+                    return
+                }
+                $Ctx.BatchDisabled = $true
+                return
             }
-            return ''
         }
     }
 
@@ -1926,10 +2572,8 @@ $script:ScanWorker = {
             return [pscustomobject]@{ Text = $glossaryHit; Detected = $Ctx.From; FromCache = $true; Failed = $false; Skipped = $false }
         }
 
-        if ($Ctx.NoNetwork) {
-            return [pscustomobject]@{ Text = $Text; Detected = $Ctx.From; FromCache = $false; Failed = $false; Skipped = $true }
-        }
-
+        # Cached translations are usable even offline: check the cache before
+        # deciding that no provider may be contacted.
         $cacheKey = '{0}|{1}|{2}|{3}' -f $Ctx.Provider, $Ctx.From, $Ctx.To, $Text
         if ($Ctx.Cache.ContainsKey($cacheKey)) {
             $hit = $Ctx.Cache[$cacheKey]
@@ -1942,11 +2586,14 @@ $script:ScanWorker = {
             }
         }
 
+        if ($Ctx.NoNetwork) {
+            return [pscustomobject]@{ Text = $Text; Detected = $Ctx.From; FromCache = $false; Failed = $false; Skipped = $true }
+        }
+
         $lastError = $null
         $failureAttempts = 0
-        $throttleEvents = 0
         while (-not $Ctx.Cancel -and -not $Ctx.FatalError) {
-            # Every worker shares one pacing gate and one throttle gate.
+            # One global pacing gate and one backoff gate.
             Wait-ThrottleGate
             Wait-RequestSlot
             if ($Ctx.Cancel -or $Ctx.FatalError) { break }
@@ -1960,6 +2607,8 @@ $script:ScanWorker = {
                 if ([string]::IsNullOrWhiteSpace($result.Text)) { throw 'Empty translation returned.' }
 
                 Record-RequestSuccess
+                Enter-CtxLock
+                try { $Ctx.ConsecutiveFailures = 0 } finally { Exit-CtxLock }
                 $Ctx.Cache[$cacheKey] = [pscustomobject]@{ Text = $result.Text; Detected = $result.Detected }
                 return [pscustomobject]@{
                     Text      = (Expand-Glossary -Text $result.Text -Glossary $Ctx.Glossary)
@@ -1971,21 +2620,27 @@ $script:ScanWorker = {
             }
             catch {
                 $lastError = $_
-                $status = 0
-                try {
-                    if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {
-                        $status = [int]$_.Exception.Response.StatusCode
-                    }
-                } catch { }
+                $status = Get-ErrorHttpStatus -ErrorRecord $_
 
-                # Auth failures will not fix themselves; surface them immediately.
-                if ($status -eq 401 -or $status -eq 403) {
-                    $Ctx.FatalError = "Authentication failed (HTTP $status). Check the API key."
+                # Errors that retries cannot fix (bad key, rejected language,
+                # quota) stop the scan immediately with the specific reason.
+                $fatalMessage = Get-ProviderFatalMessage -Status $status
+                if ($fatalMessage) {
+                    Enter-CtxLock
+                    try { if (-not $Ctx.FatalError) { $Ctx.FatalError = $fatalMessage } } finally { Exit-CtxLock }
+                    break
+                }
+
+                # Google's HTTP 429 / "Sorry..." block will not clear in the
+                # seconds a scan can wait; fail at once with what to do next.
+                $throttleFatal = Get-ThrottleFatalMessage -Status $status -Message $_.Exception.Message
+                if ($throttleFatal) {
+                    Enter-CtxLock
+                    try { if (-not $Ctx.FatalError) { $Ctx.FatalError = $throttleFatal } } finally { Exit-CtxLock }
                     break
                 }
 
                 if (Test-ThrottleSignal -Status $status -Message $_.Exception.Message) {
-                    $throttleEvents++
                     $decision = Register-ThrottleEvent -Reason $_.Exception.Message
                     if ($decision.Fatal) { break }
                     continue
@@ -2000,7 +2655,23 @@ $script:ScanWorker = {
         }
 
         if ($lastError -and -not $Ctx.FatalError) {
-            Publish-Message @{ Kind = 'Warn'; Text = "Translation failed for '$Text': $($lastError.Exception.Message)" }
+            # One bad name is an ordinary failure; three different names failing
+            # every retry in a row means the provider is not reachable. Stop
+            # instead of spending minutes on timeouts for the whole folder.
+            $stopNow = $false
+            Enter-CtxLock
+            try {
+                $Ctx.ConsecutiveFailures = [int]$Ctx.ConsecutiveFailures + 1
+                if ([int]$Ctx.ConsecutiveFailures -ge 3) {
+                    $Ctx.FatalError = 'Translation provider failed 3 names in a row. Cached results are kept; check the network, turn on Offline (cached names only), or switch provider.'
+                    $stopNow = $true
+                }
+            } finally { Exit-CtxLock }
+            if ($stopNow) {
+                Publish-Message @{ Kind = 'Warn'; Text = 'Provider unreachable; stopping after 3 failures in a row.' }
+            } else {
+                Publish-Message @{ Kind = 'Warn'; Text = "Translation failed for '$Text': $($lastError.Exception.Message)" }
+            }
         }
         return [pscustomobject]@{ Text = $Text; Detected = $Ctx.From; FromCache = $false; Failed = $true; Skipped = $false }
     }
@@ -2126,19 +2797,22 @@ $script:ScanWorker = {
         $Ctx.Total = $ordered.Count
         Publish-Message @{ Kind = 'Total'; Value = $ordered.Count }
 
-        # Partition round-robin so each worker sees a mix of depths and folders.
-        $myCandidates = $ordered
-        if ($WorkerCount -gt 1) {
-            $mine = New-Object System.Collections.Generic.List[object]
-            for ($index = 0; $index -lt $ordered.Count; $index++) {
-                if (($index % $WorkerCount) -eq $WorkerIndex) { $mine.Add($ordered[$index]) }
-            }
-            $myCandidates = $mine.ToArray()
-        }
+        # One worker scans and translates; batching hides most of the latency.
+        $myCandidates = @($ordered)
+        $candidatePosition = -1
 
         foreach ($candidate in $myCandidates) {
             if ($Ctx.Cancel) { break }
             if ($Ctx.FatalError) { break }
+            $candidatePosition++
+            # Prefetch the next group of candidates in one or more batch
+            # requests; the per-candidate loop below then finds them in the
+            # cache, so a cached or failed batch still uses the single path.
+            if (($candidatePosition % 24) -eq 0) {
+                $groupEnd = [Math]::Min($myCandidates.Count - 1, $candidatePosition + 23)
+                Invoke-GoogleBatchPrefetch -Candidates $myCandidates[$candidatePosition..$groupEnd]
+                if ($Ctx.Cancel -or $Ctx.FatalError) { break }
+            }
 
             $processed = Next-ProcessedCount
             $base = $candidate.Base
@@ -2219,20 +2893,6 @@ $script:ScanWorker = {
                     $translated = Convert-NameCase -Text $assembled.ToString() -Mode $Ctx.CaseMode
                     $expanded   = Expand-NameTemplate -Template $Ctx.Template -Translated $translated -Original $base -Lang $detected
                     $expanded   = Expand-Glossary -Text $expanded -Glossary $Ctx.Glossary
-
-                    if ($Ctx.Transliteration -and $Ctx.Transliteration -ne 'Off' -and (Test-HasNonLatinLetters $base)) {
-                        $needsRomanization = ($Ctx.Transliteration -eq 'Replace') -or (Test-HasNonLatinLetters $expanded)
-                        if ($needsRomanization) {
-                            $roman = Get-Romanization -Text $base
-                            if (-not [string]::IsNullOrWhiteSpace($roman)) {
-                                if ($Ctx.Transliteration -eq 'Replace') {
-                                    $expanded = $roman
-                                } else {
-                                    $expanded = '{0} ({1})' -f $expanded, $roman
-                                }
-                            }
-                        }
-                    }
 
                     $newBase = Get-SafeFileName -Name $expanded -MaxLength $Ctx.MaxNameLength
 
@@ -2332,7 +2992,7 @@ function Invoke-SelfTest {
         return $path
     }
 
-    Write-Host "Translate Names $script:AppVersion - offline self-test" -ForegroundColor Cyan
+    Write-Host "$script:AppName $script:AppVersion - offline self-test" -ForegroundColor Cyan
     Write-Host "Safe name sanitising"
 
     Test-StringEqual 'invalid characters become underscores' (Get-SafeFileName -Name 'a<b>c:d"e/f\g|h?i*j' -MaxLength 120) 'a_b_c_d_e_f_g_h_i_j'
@@ -2370,9 +3030,19 @@ function Invoke-SelfTest {
     Test-StringEqual 'unknown mode is a no-op' (Convert-NameCase -Text 'Hello' -Mode 'As returned') 'Hello'
     Test-StringEqual 'target-language name still takes upper case' (Get-RecasedName -Base 'notes' -Mode 'UPPER CASE' -MaxLength 120) 'NOTES'
     Test-StringEqual 'as-returned leaves a target-language name alone' (Get-RecasedName -Base 'notes' -Mode 'As returned' -MaxLength 120) ''
-    Test-StringEqual 'include label: both' (Get-IncludeLabel -Files $true -Folders $true) 'Files + folders'
-    Test-StringEqual 'include label: files' (Get-IncludeLabel -Files $true -Folders $false) 'Files only'
-    Test-StringEqual 'include label: folders' (Get-IncludeLabel -Files $false -Folders $true) 'Folders only'
+    Write-Host "Languages and swap"
+    Test-StringEqual 'Welsh maps to Google code cy' ([string]$script:LangMap['Welsh']) 'cy'
+    Test-StringEqual 'Haitian Creole maps to Google code ht' ([string]$script:LangMap['Haitian Creole']) 'ht'
+    Test-StringEqual 'code lookup finds a newly added language' ([string]$script:CodeToName['cy']) 'Welsh'
+    Write-TestCheck 'language list covers 130+ languages' (@($script:LangMap.Keys).Count -ge 130) ([string]@($script:LangMap.Keys).Count)
+    $uniqueCodes = @($script:LangMap.Values | Where-Object { $_ -ne 'auto' } | Sort-Object -Unique)
+    Test-StringEqual 'all Google language codes are unique' ([string]$uniqueCodes.Count) ([string](@($script:LangMap.Keys).Count - 1))
+    $swap1 = Get-SwappedLanguages -Source 'French' -Target 'English'
+    Test-StringEqual 'swap trades explicit source and target' (([string]$swap1.Ok) + '|' + [string]$swap1.Source + '|' + [string]$swap1.Target) 'True|English|French'
+    $swap2 = Get-SwappedLanguages -Source 'Auto-Detect' -Target 'English' -FallbackSource 'Spanish'
+    Test-StringEqual 'swap uses the last explicit source under Auto-Detect' (([string]$swap2.Ok) + '|' + [string]$swap2.Source + '|' + [string]$swap2.Target) 'True|English|Spanish'
+    $swap3 = Get-SwappedLanguages -Source 'Auto-Detect' -Target 'English' -FallbackSource ''
+    Write-TestCheck 'swap asks for a source when only Auto-Detect is known' ((-not $swap3.Ok) -and ($swap3.Message -match 'source')) ([string]$swap3.Message)
 
     Write-Host "Unicode and emoji names"
     function New-Unicode {
@@ -2401,16 +3071,26 @@ function Invoke-SelfTest {
     Test-StringEqual 'typo token is flagged (and missing translated)' ([string]$tokenIssues.Count) '2'
     Write-TestCheck 'typo message names the token' ([bool](@($tokenIssues | Where-Object { $_ -match '\{translatd\}' }).Count)) ($tokenIssues -join ' / ')
 
-    Write-Host "Throttling policy"
-    Test-StringEqual 'first throttle backs off 60s' ([string](Get-ThrottleDecision -ThrottleCount 1).DelayMs) '60000'
-    Test-StringEqual 'second throttle backs off 2m' ([string](Get-ThrottleDecision -ThrottleCount 2).DelayMs) '120000'
-    Test-StringEqual 'third throttle is capped at 3m' ([string](Get-ThrottleDecision -ThrottleCount 3).DelayMs) '180000'
-    Write-TestCheck 'fourth throttle trips the circuit breaker' ([bool](Get-ThrottleDecision -ThrottleCount 4).Fatal)
+    Write-Host "Throttling and provider errors"
+    Test-StringEqual 'first transient slowdown backs off 60s' ([string](Get-ThrottleDecision -ThrottleCount 1).DelayMs) '60000'
+    Test-StringEqual 'second transient slowdown backs off 2m' ([string](Get-ThrottleDecision -ThrottleCount 2).DelayMs) '120000'
+    Test-StringEqual 'third transient slowdown is capped at 3m' ([string](Get-ThrottleDecision -ThrottleCount 3).DelayMs) '180000'
+    Write-TestCheck 'fourth slowdown trips the circuit breaker' ([bool](Get-ThrottleDecision -ThrottleCount 4).Fatal)
     Test-StringEqual 'backoff is capped at 3 minutes' ([string](Get-ThrottleDecision -ThrottleCount 8 -MaxThrottles 20).DelayMs) '180000'
-    Write-TestCheck 'HTTP 429 is a throttle signal' ([bool](Test-ThrottleSignal -Status 429 -Message 'x'))
-    Write-TestCheck 'HTTP 503 is a throttle signal' ([bool](Test-ThrottleSignal -Status 503 -Message 'x'))
-    Write-TestCheck 'HTTP 401 is not a throttle signal' ([bool](-not (Test-ThrottleSignal -Status 401 -Message 'unauthorized')))
-    Write-TestCheck 'HTML response is a throttle signal' ([bool](Test-ThrottleSignal -Status 200 -Message 'Provider returned HTML instead of JSON (throttled).'))
+    Write-TestCheck 'HTTP 503 is a retryable slowdown' ([bool](Test-ThrottleSignal -Status 503 -Message 'x'))
+    Write-TestCheck 'HTTP 401 is not a slowdown' ([bool](-not (Test-ThrottleSignal -Status 401 -Message 'unauthorized')))
+    $fatal429 = Get-ThrottleFatalMessage -Status 429 -Message 'Too Many Requests'
+    Write-TestCheck 'HTTP 429 stops with actionable next steps' (($fatal429 -match 'HTTP 429') -and ($fatal429 -match 'Offline') -and ($fatal429 -match 'Request delay ms')) ([string]$fatal429)
+    $fatalSorry = Get-ThrottleFatalMessage -Status 200 -Message 'Provider returned HTML instead of JSON (throttled).'
+    Write-TestCheck 'Google Sorry page fails fast with an actionable message' (($fatalSorry -match 'throttling page') -and ($fatalSorry -match 'Offline') -and ($fatalSorry -match 'Request delay ms')) ([string]$fatalSorry)
+    $fatalBusy = 'Translation provider stayed busy (4 slowdowns in 2 minutes). Cached results are kept; retry later, raise "Request delay ms", or switch provider.'
+    Write-TestCheck 'Google Translate link carries the selected language pair' ((Get-GoogleTranslateUrl -SourceName 'Japanese' -TargetName 'German') -eq 'https://translate.google.com/?sl=ja&tl=de&op=translate') (Get-GoogleTranslateUrl -SourceName 'Japanese' -TargetName 'German')
+    Write-TestCheck 'Google Translate link falls back to Auto-Detect and English' ((Get-GoogleTranslateUrl -SourceName 'Unknown' -TargetName 'Unknown') -eq 'https://translate.google.com/?sl=auto&tl=en&op=translate') (Get-GoogleTranslateUrl -SourceName 'Unknown' -TargetName 'Unknown')
+    Write-TestCheck 'throttle stop is offered for Google only' ([bool]((Test-GoogleThrottleStop -Provider 'Google' -Message $fatal429) -and (Test-GoogleThrottleStop -Provider 'Google' -Message $fatalBusy) -and -not (Test-GoogleThrottleStop -Provider 'DeepL' -Message $fatal429) -and -not (Test-GoogleThrottleStop -Provider 'Google' -Message 'Authentication failed (HTTP 401). Check the API key.'))) 'provider check'
+    Test-StringEqual 'HTTP 401 is an auth failure' (Get-ProviderFatalMessage -Status 401) 'Authentication failed (HTTP 401). Check the API key.'
+    Write-TestCheck 'HTTP 400 is reported as a rejected request' ((Get-ProviderFatalMessage -Status 400) -match 'rejected')
+    Write-TestCheck 'HTTP 456 is reported as a quota error' ((Get-ProviderFatalMessage -Status 456) -match 'quota')
+    Test-StringEqual 'HTTP 500 stays retryable' (Get-ProviderFatalMessage -Status 500) ''
     $jitterOk = $true
     for ($i = 0; $i -lt 20; $i++) {
         $jitter = New-ThrottleJitter -DelayMs 10000
@@ -2450,7 +3130,6 @@ function Invoke-SelfTest {
     $parsedGoogle = ConvertFrom-GoogleResponse -Response $googleFixture
     Test-StringEqual 'Google translation parsed' $parsedGoogle.Text 'What is your name?'
     Test-StringEqual 'Google detected language parsed' $parsedGoogle.Detected 'ja'
-    Test-StringEqual 'Google romanisation parsed' $parsedGoogle.Romanized 'Kiminonaha.'
     $emptyGoogle = ConvertFrom-GoogleResponse -Response @()
     Test-StringEqual 'empty Google response yields empty text' $emptyGoogle.Text ''
 
@@ -2460,6 +3139,31 @@ function Invoke-SelfTest {
     $parsedDeepL = ConvertFrom-DeepLResponse -Response $deeplFixture
     Test-StringEqual 'DeepL translation parsed' $parsedDeepL.Text 'Hallo'
     Test-StringEqual 'DeepL detected language lowered' $parsedDeepL.Detected 'en'
+
+    Write-Host "Batch transport and DeepL codes"
+    $batchFixture = @(@('Annual report', 'fr'), @('Spirited Away', 'ja'))
+    $parsedBatch = ConvertFrom-GoogleBatchResponse -Response $batchFixture
+    Write-TestCheck 'batch response is valid for a pair list' ([bool]($parsedBatch -and $parsedBatch.Valid))
+    Test-StringEqual 'batch response keeps one pair per name' ([string]@($parsedBatch.Items).Count) '2'
+    Test-StringEqual 'batch response parses text and detected language' (([string]$parsedBatch.Items[1].Text) + '|' + [string]$parsedBatch.Items[1].Detected) 'Spirited Away|ja'
+    Write-TestCheck 'batch response rejects HTML text' ($null -eq (ConvertFrom-GoogleBatchResponse -Response '<html>'))
+    Write-TestCheck 'batch response rejects a malformed item' ($null -eq (ConvertFrom-GoogleBatchResponse -Response @([pscustomobject]@{ bad = 1 })))
+    $chunkSource = @('aa', 'bb', 'cc', 'dd', 'ee')
+    $chunks = @(Get-BatchTextChunks -Texts $chunkSource -MaxItems 2 -MaxEncodedLength 2500)
+    Test-StringEqual 'batch chunks respect the item limit' ([string]$chunks.Count) '3'
+    $chunkCounts = (@($chunks | ForEach-Object { @($_.Texts).Count }) -join ',')
+    Test-StringEqual 'batch chunks split as 2,2,1' $chunkCounts '2,2,1'
+    $lengthChunks = @(Get-BatchTextChunks -Texts @(('a' * 20), ('b' * 20), ('c' * 20), ('d' * 20), ('e' * 20)) -MaxItems 10 -MaxEncodedLength 50)
+    $lengthCounts = (@($lengthChunks | ForEach-Object { @($_.Texts).Count }) -join ',')
+    Test-StringEqual 'batch chunks respect the encoded URL budget' $lengthCounts '2,2,1'
+    Test-StringEqual 'DeepL simplified Chinese target is ZH-HANS' (ConvertTo-DeepLCode -Code 'zh-CN' -AsTarget) 'ZH-HANS'
+    Test-StringEqual 'DeepL traditional Chinese target is ZH-HANT' (ConvertTo-DeepLCode -Code 'zh-TW' -AsTarget) 'ZH-HANT'
+    Test-StringEqual 'DeepL Chinese source is ZH' (ConvertTo-DeepLCode -Code 'zh-CN') 'ZH'
+    Test-StringEqual 'DeepL English target is EN-US' (ConvertTo-DeepLCode -Code 'en' -AsTarget) 'EN-US'
+    Test-StringEqual 'DeepL Portuguese target is PT-BR' (ConvertTo-DeepLCode -Code 'pt' -AsTarget) 'PT-BR'
+    Test-StringEqual 'DeepL Hebrew code is HE' (ConvertTo-DeepLCode -Code 'iw') 'HE'
+    Test-StringEqual 'DeepL Norwegian code is NB' (ConvertTo-DeepLCode -Code 'no') 'NB'
+    Test-StringEqual 'DeepL does not map Tagalog to Indonesian' (ConvertTo-DeepLCode -Code 'tl') 'TL'
 
     Write-Host "Glossary"
     $glossary = @(
@@ -2491,6 +3195,23 @@ function Invoke-SelfTest {
     Test-StringEqual 'case-sensitive term ignores other case' (Expand-Glossary -Text 'senpai' -Glossary $glossaryMixed) 'senpai'
     Test-StringEqual 'case-sensitive term matches its own case' (Expand-Glossary -Text 'Senpai' -Glossary $glossaryMixed) 'Senpai'
     Test-StringEqual 'mixed glossary keeps ignoring case' (Expand-Glossary -Text 'NAKAMA' -Glossary $glossaryMixed) 'Crewmate'
+
+    $quotedFields = @(Split-GlossaryFields -Line '"One, Two",Target,"a ""quote"""' -Delimiter ',')
+    Test-StringEqual 'glossary parser keeps commas inside quotes' ([string]$quotedFields.Count) '3'
+    Test-StringEqual 'glossary parser unquotes doubled quotes' $quotedFields[2] 'a "quote"'
+    Test-StringEqual 'glossary writer quotes fields with commas' (ConvertTo-GlossaryCsvLine -Source 'One, Two' -Target 'Ziel' -CaseSensitive $true) '"One, Two",Ziel,true'
+    $mergedTerms = @(Merge-GlossaryTerm -Terms @([pscustomobject]@{ Source = 'Alpha'; Target = 'Alt'; CaseSensitive = $false }) -Source 'alpha' -Target 'Neu' -CaseSensitive $true)
+    Test-StringEqual 'glossary merge updates a source ignoring case' (([string]$mergedTerms.Count) + '|' + [string]$mergedTerms[0].Target + '|' + [string]$mergedTerms[0].CaseSensitive) '1|Neu|True'
+    $glossaryTestPath = Join-Path ([System.IO.Path]::GetTempPath()) ('tn-glossary-' + [guid]::NewGuid().ToString('N') + '.csv')
+    try {
+        Save-GlossaryTerms -Path $glossaryTestPath -Terms @([pscustomobject]@{ Source = 'One, Two'; Target = 'Eins, Zwei'; CaseSensitive = $false }) -Preamble @('# header')
+        $roundTerms = @(Import-Glossary -Path $glossaryTestPath)
+        Test-StringEqual 'glossary csv round-trips a quoted term' (([string]$roundTerms.Count) + '|' + $roundTerms[0].Source + '|' + $roundTerms[0].Target) '1|One, Two|Eins, Zwei'
+        $savedText = [System.IO.File]::ReadAllText($glossaryTestPath)
+        Write-TestCheck 'glossary save keeps the existing header' ($savedText -match '^# header')
+    } finally {
+        if (Test-Path -LiteralPath $glossaryTestPath) { Remove-Item -LiteralPath $glossaryTestPath -Force -ErrorAction SilentlyContinue }
+    }
 
     Write-Host "Relative paths"
     Test-StringEqual 'relative path strips the root' (ConvertTo-RelativePath -Path 'C:\A\b\c' -Root 'C:\A') 'b\c'
@@ -2651,10 +3372,10 @@ function Invoke-SelfTest {
         Test-StringEqual 'corrupt settings fall back to defaults' ([string]$brokenSettings.TargetLanguage) 'English'
         Test-StringEqual 'defaults still expose every settings key' ([string]@($brokenSettings.Keys).Count) ([string]@($script:DefaultSettings.Keys).Count)
 
-        Set-ContentAtomic -Path $script:SettingsPath -Content '{"TargetLanguage":"German","Transliteration":"Bogus","MaxDepth":-5}'
+        Set-ContentAtomic -Path $script:SettingsPath -Content '{"TargetLanguage":"German","UiMode":"Bogus","MaxDepth":-5}'
         $partialSettings = Import-Settings
         Test-StringEqual 'valid partial settings are applied' ([string]$partialSettings.TargetLanguage) 'German'
-        Test-StringEqual 'unknown transliteration mode is normalised' ([string]$partialSettings.Transliteration) 'Off'
+        Write-TestCheck 'unknown and removed settings keys are ignored' (-not $partialSettings.ContainsKey('UiMode'))
         Test-StringEqual 'negative max depth is normalised' ([string]$partialSettings.MaxDepth) '0'
 
         $script:CachePath = Join-Path $testRoot 'cache.json'
@@ -2712,6 +3433,7 @@ function Invoke-HeadlessPlan {
     $settings = Import-Settings
     $glossary = Import-Glossary
     $cache    = Import-TranslationCache
+    $cacheBaseline = $cache.Count
 
     $fromName = if ($From) { $From } else { [string]$settings.SourceLanguage }
     $toName   = if ($To) { $To } else { [string]$settings.TargetLanguage }
@@ -2747,19 +3469,20 @@ function Invoke-HeadlessPlan {
         Cache             = $cache
         HelperSource      = $script:HelperSource
         Queue             = $queue
+        ListOnly          = $false
         Cancel            = $false
         Done              = $false
         FatalError        = $null
         Total             = 0
         ProtectTags       = [bool]$settings.ProtectTags
-        Transliteration   = [string]$settings.Transliteration
         Glossary          = $glossary
         NoNetwork         = [bool]$Offline
+        BatchRequests     = ([bool]$settings.BatchRequests -and -not $Offline)
+        BatchDisabled     = $false
         ConsecutiveFailures = 0
         Lock              = (New-Object object)
         Processed         = 0
         WorkersRemaining  = 1
-        ParallelRequests  = 1
         NextRequestAt     = [DateTime]::MinValue
         ThrottleCount     = 0
         ThrottleUntil     = [DateTime]::MinValue
@@ -2824,13 +3547,24 @@ function Invoke-HeadlessPlan {
     $targetCsv = if ($OutCsv) { [System.IO.Path]::GetFullPath($OutCsv) } else { Join-Path $script:DataDir 'translate-names-plan.csv' }
     $rows | Export-Csv -LiteralPath $targetCsv -NoTypeInformation -Encoding UTF8
 
+    # Plans used to read cache.json but never write it, so every run translated
+    # the same names again. Save new entries after an online plan; offline plans
+    # write nothing.
+    if (-not $Offline -and $cache.Count -ne $cacheBaseline) {
+        Export-TranslationCache -Cache $cache
+    }
+
     if (-not $Quiet) {
         Write-Host ("Plan for {0}" -f $rootPath) -ForegroundColor Cyan
         Write-Host ("  scanned: {0}  to rename: {1}  conflicts: {2}" -f $items.Count, $planInput.Count, @($plan | Where-Object { $_.IsBlocked }).Count)
-        if ($fatal) { Write-Host ("  stopped: {0}" -f $fatal) -ForegroundColor Red }
         Write-Host ("  csv: {0}" -f $targetCsv) -ForegroundColor DarkGray
     }
-    if ($fatal) { return 2 }
+    if ($fatal) {
+        # Always report a stop on standard error, even with -Quiet, so scripts
+        # see the reason next to exit code 2.
+        [Console]::Error.WriteLine("Translation stopped: $fatal")
+        return 2
+    }
     return 0
 }
 
@@ -2867,6 +3601,9 @@ $script:UndoJournal    = New-Object System.Collections.Generic.List[object]
 $script:UndoBatches    = @()
 $script:FinalPlan      = @()
 $script:GlossaryPattern = $null
+$script:GlossaryRevision = 0
+$script:LastExplicitSource = ''
+$script:ScanNotice = ''
 # target path -> plan entry, so a single-row edit can tell in one lookup whether
 # its new name is free without re-planning the whole queue.
 $script:PlanIndex      = $null
@@ -2902,14 +3639,21 @@ function Get-ThemeBrush {
 
 #region ---------------------------------------------------------- Control factories
 
+function New-PlainLabel {
+    # QuietLabel ignores double-click: Windows copies a stock Label's text to
+    # the clipboard on double-click (SS_NOTIFY static behavior since Vista).
+    if ($script:InteropReady) { return New-Object TranslateNames.QuietLabel }
+    return New-Object System.Windows.Forms.Label
+}
+
 function New-ThemedLabel {
     param([string]$Text, [switch]$Bold, [switch]$Subtle)
-    $label = New-Object System.Windows.Forms.Label
-    $label.Text     = $Text
-    $label.AutoSize = $true
-    $label.Anchor   = 'Left'
-    $label.Margin   = New-Object System.Windows.Forms.Padding(0, (Scale-Px 6), (Scale-Px 8), (Scale-Px 4))
+    $label = New-PlainLabel
+    $label.Text      = $Text
+    $label.AutoSize  = $true
+    $label.Anchor    = 'Left'
     $label.ForeColor = if ($Subtle) { $script:Theme.Subtle } else { $script:Theme.Foreground }
+    $label.Margin    = New-Object System.Windows.Forms.Padding(0, (Scale-Px 5), (Scale-Px 10), (Scale-Px 4))
     if ($Bold) { $label.Font = New-Object System.Drawing.Font('Segoe UI', 9.75, [System.Drawing.FontStyle]::Bold) }
     return $label
 }
@@ -2922,7 +3666,7 @@ function New-ThemedTextBox {
     $box.BorderStyle = 'FixedSingle'
     $box.BackColor   = $script:Theme.ControlBack
     $box.ForeColor   = $script:Theme.ControlFore
-    $box.Margin      = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 12), (Scale-Px 3))
+    $box.Margin      = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), (Scale-Px 12), (Scale-Px 4))
     if ($Password) { $box.UseSystemPasswordChar = $true }
     return $box
 }
@@ -2930,13 +3674,13 @@ function New-ThemedTextBox {
 function New-ThemedCombo {
     param([string[]]$Items, [string]$Selected)
     $combo = New-Object System.Windows.Forms.ComboBox
-    $combo.DropDownStyle = 'DropDownList'
-    $combo.FlatStyle     = 'Flat'
-    $combo.Dock          = 'Fill'
-    $combo.BackColor     = $script:Theme.ControlBack
-    $combo.ForeColor     = $script:Theme.ControlFore
-    $combo.Margin        = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 12), (Scale-Px 3))
-    $combo.IntegralHeight = $false
+    $combo.DropDownStyle    = 'DropDownList'
+    $combo.FlatStyle        = 'Flat'
+    $combo.Dock             = 'Fill'
+    $combo.BackColor        = $script:Theme.ControlBack
+    $combo.ForeColor        = $script:Theme.ControlFore
+    $combo.Margin           = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 12), (Scale-Px 3))
+    $combo.IntegralHeight   = $false
     $combo.MaxDropDownItems = 18
     [void]$combo.Items.AddRange([object[]]$Items)
     if ($Selected -and $combo.Items.Contains($Selected)) { $combo.SelectedItem = $Selected }
@@ -2950,8 +3694,10 @@ function New-ThemedCheckBox {
     $check.Text      = $Text
     $check.Checked   = $Checked
     $check.AutoSize  = $true
+    $check.Anchor    = 'Left'
     $check.ForeColor = $script:Theme.Foreground
-    $check.Margin    = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), 0, (Scale-Px 3))
+    $check.BackColor = [System.Drawing.Color]::Transparent
+    $check.Margin    = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), (Scale-Px 12), (Scale-Px 4))
     return $check
 }
 
@@ -2975,30 +3721,68 @@ function New-ThemedNumeric {
     return $numeric
 }
 
-function New-AccentButton {
-    param([string]$Text, [System.Drawing.Color]$Accent, [int]$Width = 150, [switch]$Disabled, [switch]$FitText)
-    $button = New-Object System.Windows.Forms.Button
-    $button.Text      = $Text
-    $button.Width     = (Scale-Px $Width)
-    $button.Height    = (Scale-Px 34)
-    $button.FlatStyle = 'Flat'
-    $button.BackColor = $Accent
-    $button.UseVisualStyleBackColor = $false
-    $button.Margin    = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 10), 0)
-    $button.Enabled   = -not $Disabled
-    if ($FitText) {
-        # At 150%+ scaling a caption can be wider than its nominal width; let the
-        # button grow to its text instead of clipping it.
-        $button.AutoSize = $true
-        $button.AutoSizeMode = 'GrowAndShrink'
-        $button.MinimumSize = New-Object System.Drawing.Size((Scale-Px $Width), 0)
-        $button.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 8), (Scale-Px 2), (Scale-Px 8), (Scale-Px 2))
-    }
+function Blend-Color {
+    param([System.Drawing.Color]$From, [System.Drawing.Color]$To, [double]$Amount)
+    if ($Amount -lt 0) { $Amount = 0 }
+    if ($Amount -gt 1) { $Amount = 1 }
+    $r = [int][Math]::Round($From.R + ($To.R - $From.R) * $Amount)
+    $g = [int][Math]::Round($From.G + ($To.G - $From.G) * $Amount)
+    $b = [int][Math]::Round($From.B + ($To.B - $From.B) * $Amount)
+    return [System.Drawing.Color]::FromArgb($r, $g, $b)
+}
 
-    # Pick readable text for the accent instead of assuming white.
-    $luminance = (0.299 * $Accent.R + 0.587 * $Accent.G + 0.114 * $Accent.B)
-    $button.ForeColor = if ($luminance -gt 150) { [System.Drawing.Color]::Black } else { [System.Drawing.Color]::White }
-    $button.FlatAppearance.BorderSize = 0
+function Get-ButtonStyle {
+    param([System.Drawing.Color]$Accent)
+    $disabledFill = if ($script:IsDark) { New-Rgb 42 45 51 } else { New-Rgb 228 231 236 }
+    $disabledText = if ($script:IsDark) { New-Rgb 102 108 117 } else { New-Rgb 152 162 179 }
+    if ($Accent.ToArgb() -eq $script:AccentNeutral.ToArgb()) {
+        return @{
+            Back = $script:Theme.Surface; Fore = $script:Theme.Foreground
+            Hover = $script:Theme.HoverSurface; Down = $script:Theme.PressedSurface
+            Outlined = $true; Outline = $script:Theme.Border
+            Disabled = $disabledFill; DisabledText = $disabledText
+        }
+    }
+    $white = [System.Drawing.Color]::White
+    $black = [System.Drawing.Color]::Black
+    $hoverTarget = if ($script:IsDark) { $white } else { $black }
+    return @{
+        Back = $Accent; Fore = $white
+        Hover = (Blend-Color -From $Accent -To $hoverTarget -Amount 0.16)
+        Down  = (Blend-Color -From $Accent -To $black       -Amount 0.16)
+        Outlined = $false; Outline = $Accent
+        Disabled = $disabledFill; DisabledText = $disabledText
+    }
+}
+
+function New-AccentButton {
+    param([string]$Text, [System.Drawing.Color]$Accent, [int]$Width = 120, [switch]$Disabled, [switch]$FitText)
+    $style = Get-ButtonStyle -Accent $Accent
+    $interop = [bool]$script:InteropReady
+    $button = if ($interop) { New-Object TranslateNames.ModernButton } else { New-Object System.Windows.Forms.Button }
+    $button.Text        = $Text
+    $button.AutoSize    = $true
+    $button.AutoSizeMode = 'GrowAndShrink'
+    $height = if ($interop) { Scale-Px 36 } else { Scale-Px 32 }
+    $button.MinimumSize = New-Object System.Drawing.Size((Scale-Px $Width), $height)
+    $button.Padding     = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 4), (Scale-Px 14), (Scale-Px 4))
+    $button.Margin      = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 8), 0)
+    $button.Enabled     = -not $Disabled
+    $button.BackColor   = $style.Back
+    $button.ForeColor   = $style.Fore
+    $button.UseVisualStyleBackColor = $false
+    if ($interop) {
+        $button.CornerRadius      = [int](Scale-Px 6)
+        $button.Outlined          = [bool]$style.Outlined
+        $button.OutlineColor      = $style.Outline
+        $button.HoverColor        = $style.Hover
+        $button.DownColor         = $style.Down
+        $button.DisabledColor     = $style.Disabled
+        $button.DisabledTextColor = $style.DisabledText
+    } else {
+        $button.FlatStyle = 'Flat'
+        $button.FlatAppearance.BorderSize = 0
+    }
     return $button
 }
 
@@ -3008,10 +3792,10 @@ function New-AccentButton {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text            = "$script:AppName $script:AppVersion"
-$form.Font            = New-Object System.Drawing.Font('Segoe UI', 9.75, [System.Drawing.FontStyle]::Regular)
+$form.Font            = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Regular)
 $form.AutoScaleMode   = 'Font'
 $form.StartPosition   = 'CenterScreen'
-$form.MinimumSize     = New-Object System.Drawing.Size((Scale-Px 480), (Scale-Px 400))
+$form.MinimumSize     = New-Object System.Drawing.Size((Scale-Px 820), (Scale-Px 560))
 $form.AllowDrop       = $true
 $form.BackColor       = $script:Theme.Background
 $form.ForeColor       = $script:Theme.Foreground
@@ -3029,59 +3813,143 @@ $root = New-Object System.Windows.Forms.TableLayoutPanel
 $root.Dock        = 'Fill'
 $root.ColumnCount = 1
 $root.RowCount    = 9
-$root.Padding     = New-Object System.Windows.Forms.Padding((Scale-Px 12), (Scale-Px 10), (Scale-Px 12), (Scale-Px 8))
+$root.Padding     = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 12), (Scale-Px 16), (Scale-Px 10))
 $root.BackColor   = $script:Theme.Background
 [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 foreach ($i in 0..4) {
     [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 }
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-foreach ($i in 0..2) {
-    [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, (Scale-Px 18))))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+# --- Row 0: header ----------------------------------------------------------
+$headerRow = New-Object System.Windows.Forms.TableLayoutPanel
+$headerRow.Dock         = 'Fill'
+$headerRow.AutoSize     = $true
+$headerRow.AutoSizeMode = 'GrowAndShrink'
+$headerRow.ColumnCount  = 2
+$headerRow.RowCount     = 1
+$headerRow.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+[void]$headerRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$headerRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+$titleFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+$titleFlow.Dock          = 'Fill'
+$titleFlow.AutoSize      = $true
+$titleFlow.AutoSizeMode  = 'GrowAndShrink'
+$titleFlow.FlowDirection = 'TopDown'
+$titleFlow.WrapContents  = $false
+$titleFlow.Margin        = New-Object System.Windows.Forms.Padding(0)
+
+$lblTitle = New-PlainLabel
+$lblTitle.Text      = $script:AppName
+$lblTitle.AutoSize  = $true
+$lblTitle.Font      = New-Object System.Drawing.Font('Segoe UI', 15, [System.Drawing.FontStyle]::Bold)
+$lblTitle.ForeColor = $script:Theme.Foreground
+$lblTitle.Margin    = New-Object System.Windows.Forms.Padding(0)
+
+$lblSubtitle = New-PlainLabel
+$lblSubtitle.Text      = 'Rename files and folders in any language'
+$lblSubtitle.AutoSize  = $true
+$lblSubtitle.ForeColor = $script:Theme.Subtle
+$lblSubtitle.Margin    = New-Object System.Windows.Forms.Padding(0, (Scale-Px 2), 0, 0)
+
+[void]$titleFlow.Controls.Add($lblTitle)
+[void]$titleFlow.Controls.Add($lblSubtitle)
+
+$headerButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$headerButtons.Dock          = 'Fill'
+$headerButtons.AutoSize      = $true
+$headerButtons.AutoSizeMode  = 'GrowAndShrink'
+$headerButtons.FlowDirection = 'LeftToRight'
+$headerButtons.WrapContents  = $false
+$headerButtons.Anchor        = 'Right'
+$headerButtons.Margin        = New-Object System.Windows.Forms.Padding(0)
+
+$btnOptions = New-AccentButton -Text 'Options' -Accent $script:AccentNeutral -Width 84
+$btnHelp    = New-AccentButton -Text 'Help'    -Accent $script:AccentNeutral -Width 64
+$btnHelp.Margin = New-Object System.Windows.Forms.Padding(0)
+[void]$headerButtons.Controls.Add($btnOptions)
+[void]$headerButtons.Controls.Add($btnHelp)
+
+$headerRow.Controls.Add($titleFlow,     0, 0)
+$headerRow.Controls.Add($headerButtons, 1, 0)
+
+# --- Row 1: drop zone -------------------------------------------------------
+$dropZone = if ($script:InteropReady) {
+    New-Object TranslateNames.RoundedPanel
+} else {
+    New-Object System.Windows.Forms.Panel
+}
+$dropZone.Dock          = 'Fill'
+$dropZone.Height        = (Scale-Px 82)
+$dropZone.MinimumSize   = New-Object System.Drawing.Size(0, (Scale-Px 82))
+$dropZone.BackColor     = $script:Theme.Surface
+$dropZone.Padding       = New-Object System.Windows.Forms.Padding((Scale-Px 2))
+$dropZone.Margin        = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+if ($script:InteropReady) {
+    $dropZone.CornerRadius    = [int](Scale-Px 10)
+    $dropZone.BorderColor     = $script:Theme.Border
+    $dropZone.BorderThickness = 1
+    $dropZone.Dashed          = $true
 }
 
-# --- Row 0: folder picker -------------------------------------------------
-$pathRow = New-Object System.Windows.Forms.TableLayoutPanel
-$pathRow.Dock         = 'Fill'
-$pathRow.AutoSize     = $true
-$pathRow.AutoSizeMode = 'GrowAndShrink'
-$pathRow.ColumnCount  = 3
-$pathRow.RowCount     = 1
-$pathRow.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
-[void]$pathRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$pathRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$pathRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$dropInner = New-Object System.Windows.Forms.TableLayoutPanel
+$dropInner.Dock         = 'Fill'
+$dropInner.ColumnCount  = 1
+$dropInner.RowCount     = 2
+$dropInner.BackColor    = $script:Theme.Surface
+$dropInner.Padding      = New-Object System.Windows.Forms.Padding((Scale-Px 14), (Scale-Px 8), (Scale-Px 14), (Scale-Px 8))
+$dropInner.Margin       = New-Object System.Windows.Forms.Padding(0)
+[void]$dropInner.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$dropInner.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$dropInner.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-$lblFolder = New-ThemedLabel -Text 'Folder'
+$lblDropTitle = New-PlainLabel
+$lblDropTitle.Text      = 'Drop folders or files here'
+$lblDropTitle.AutoSize  = $true
+$lblDropTitle.Font      = New-Object System.Drawing.Font('Segoe UI', 9.75, [System.Drawing.FontStyle]::Bold)
+$lblDropTitle.ForeColor = $script:Theme.Foreground
+$lblDropTitle.BackColor = $script:Theme.Surface
+$lblDropTitle.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 4))
+
+$pathLine = New-Object System.Windows.Forms.TableLayoutPanel
+$pathLine.Dock         = 'Fill'
+$pathLine.AutoSize     = $true
+$pathLine.AutoSizeMode = 'GrowAndShrink'
+$pathLine.ColumnCount  = 2
+$pathLine.RowCount     = 1
+$pathLine.BackColor    = $script:Theme.Surface
+$pathLine.Margin       = New-Object System.Windows.Forms.Padding(0)
+[void]$pathLine.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$pathLine.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
 $txtPath = New-Object System.Windows.Forms.ComboBox
 $txtPath.DropDownStyle = 'DropDown'
 $txtPath.FlatStyle     = 'Flat'
 $txtPath.Dock          = 'Fill'
 $txtPath.MaxLength     = 2048
-$txtPath.BackColor     = $script:Theme.ControlBack
+$txtPath.BackColor     = $script:Theme.Surface
 $txtPath.ForeColor     = $script:Theme.ControlFore
 $txtPath.Text          = [string]$script:Settings.LastFolder
-$txtPath.Margin        = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), (Scale-Px 8), (Scale-Px 4))
-$btnBrowse = New-AccentButton -Text 'Browse...' -Accent $script:AccentNeutral -Width 104 -FitText
-$btnBrowse.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 2), 0, (Scale-Px 2))
+$txtPath.Margin        = New-Object System.Windows.Forms.Padding(0, (Scale-Px 2), (Scale-Px 8), 0)
 
-$pathRow.Controls.Add($lblFolder, 0, 0)
-$pathRow.Controls.Add($txtPath,   1, 0)
-$pathRow.Controls.Add($btnBrowse, 2, 0)
+$btnBrowse = New-AccentButton -Text 'Browse...' -Accent $script:AccentNeutral -Width 92
+$btnBrowse.Margin = New-Object System.Windows.Forms.Padding(0)
+$btnBrowse.Anchor = 'Left'
 
-# --- Row 1: options -------------------------------------------------------
-$options = New-Object System.Windows.Forms.TableLayoutPanel
-$options.Dock         = 'Fill'
-$options.AutoSize     = $true
-$options.AutoSizeMode = 'GrowAndShrink'
-$options.ColumnCount  = 5
-$options.RowCount     = 9
-$options.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
-[void]$options.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$options.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
-[void]$options.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$options.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
-[void]$options.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+$pathLine.Controls.Add($txtPath,   0, 0)
+$pathLine.Controls.Add($btnBrowse, 1, 0)
+$dropInner.Controls.Add($lblDropTitle, 0, 0)
+$dropInner.Controls.Add($pathLine,     0, 1)
+$dropZone.Controls.Add($dropInner)
+
+# --- Option controls (live in the Options dialog) ---------------------------
+# Created once and kept unparented; the Options dialog attaches the panel while
+# it is open and detaches it on close. Settings import/export/reset therefore
+# work on one copy of the option state, exactly like the main-window controls.
 
 $languageNames = [string[]]$script:LangMap.Keys
 
@@ -3093,193 +3961,218 @@ $txtApiKey   = New-ThemedTextBox -Text '' -Password
 $txtTemplate = New-ThemedTextBox -Text ([string]$script:Settings.Template)
 $txtExclude  = New-ThemedTextBox -Text ([string]$script:Settings.ExcludePattern)
 $txtSkipExt  = New-ThemedTextBox -Text ([string]$script:Settings.SkipExtensions)
+$txtExcludeFolders = New-ThemedTextBox -Text ([string]$script:Settings.ExcludeFolders)
 $numDelay    = New-ThemedNumeric -Value ([int]$script:Settings.DelayMs) -Minimum 0 -Maximum 10000 -Increment 50
 $numMaxLen   = New-ThemedNumeric -Value ([int]$script:Settings.MaxNameLength) -Minimum 20 -Maximum 240 -Increment 5
 $numDepth    = New-ThemedNumeric -Value ([int]$script:Settings.MaxDepth) -Minimum 0 -Maximum 99 -Increment 1
-$numParallel = New-ThemedNumeric -Value ([int]$script:Settings.ParallelRequests) -Minimum 1 -Maximum 3 -Increment 1
-
-$cmbTranslit = New-ThemedCombo -Items @('Off', 'Append', 'Replace') -Selected ([string]$script:Settings.Transliteration)
-
-$lblApiKey = New-ThemedLabel -Text 'DeepL key'
 
 $lblSource = New-ThemedLabel -Text 'From'
 $lblTarget = New-ThemedLabel -Text 'To'
+$lblApiKey = New-ThemedLabel -Text 'DeepL key'
 
-$options.Controls.Add((New-ThemedLabel -Text 'Provider'),        0, 0)
-$options.Controls.Add($cmbProvider,                              1, 0)
+$chkOffline    = New-ThemedCheckBox -Text 'Offline (cached only)' -Checked ([bool]$script:Settings.Offline)
+$chkBatch      = New-ThemedCheckBox -Text 'Batch Google requests (faster: up to 24 names per request)' -Checked ([bool]$script:Settings.BatchRequests)
+$chkSkipTarget = New-ThemedCheckBox -Text 'Skip names already in the target language' -Checked ([bool]$script:Settings.SkipIfTargetLang)
+$chkProtect    = New-ThemedCheckBox -Text 'Preserve release tags (S01E02, 1080p, x265, ...)' -Checked ([bool]$script:Settings.ProtectTags)
+$chkAutoSuffix = New-ThemedCheckBox -Text 'Auto-suffix name collisions as Name (1)' -Checked ([bool]$script:Settings.AutoSuffix)
+$chkFiles      = New-ThemedCheckBox -Text 'Include files' -Checked ([bool]$script:Settings.IncludeFiles)
+$chkFolders    = New-ThemedCheckBox -Text 'Include folders' -Checked ([bool]$script:Settings.IncludeFolders)
+$chkRecurse    = New-ThemedCheckBox -Text 'Include subfolders' -Checked ([bool]$script:Settings.Recurse)
+$chkHidden     = New-ThemedCheckBox -Text 'Include hidden' -Checked ([bool]$script:Settings.IncludeHidden)
+$chkCsv        = New-ThemedCheckBox -Text 'Write a CSV rename log on apply' -Checked ([bool]$script:Settings.WriteCsvLog)
+$chkHide       = New-ThemedCheckBox -Text 'Hide unchanged' -Checked ([bool]$script:Settings.HideUnchanged)
+$btnOpenGoogle = New-AccentButton -Text 'Open Google Translate' -Accent $script:AccentNeutral -Width 150
+$btnOpenGoogle.Add_Click({ [void](Open-GoogleTranslate) })
+$lblGoogleHint = New-PlainLabel
+$lblGoogleHint.Text      = 'Blocked (HTTP 429)? Translate a word at translate.google.com in your browser, then click Preview translations again.'
+$lblGoogleHint.AutoSize  = $true
+$lblGoogleHint.Font      = New-Object System.Drawing.Font('Segoe UI', 8.75, [System.Drawing.FontStyle]::Regular)
+$lblGoogleHint.ForeColor = $script:Theme.Subtle
+$lblGoogleHint.BackColor = $script:Theme.Surface
+$lblGoogleHint.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 4))
 
-# The two limits take the right-hand cells of these rows; the languages stay
-# in the band above the grid, exactly as they do in Simple mode.
-$lblMaxLen   = New-ThemedLabel -Text 'Max name length'
-$lblDepth    = New-ThemedLabel -Text 'Max depth (0 = all)'
-$options.Controls.Add($lblMaxLen,                               2, 0)
-$options.Controls.Add($numMaxLen,                                3, 0)
+$optionsPanel = New-Object System.Windows.Forms.TableLayoutPanel
+$optionsPanel.AutoSize     = $true
+$optionsPanel.AutoSizeMode = 'GrowAndShrink'
+$optionsPanel.ColumnCount  = 4
+$optionsPanel.BackColor    = $script:Theme.Surface
+$optionsPanel.ForeColor    = $script:Theme.Foreground
+$optionsPanel.Padding      = New-Object System.Windows.Forms.Padding(0)
+[void]$optionsPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$optionsPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 55)))
+[void]$optionsPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$optionsPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
 
-$options.Controls.Add($lblApiKey,                                0, 1)
-$options.Controls.Add($txtApiKey,                                1, 1)
-$options.Controls.Add($lblDepth,                                 2, 1)
-$options.Controls.Add($numDepth,                                 3, 1)
-
-$options.Controls.Add((New-ThemedLabel -Text 'Capitalisation'),  0, 2)
-$options.Controls.Add($cmbCase,                                  1, 2)
-
-$options.Controls.Add((New-ThemedLabel -Text 'Request delay ms'), 0, 3)
-$options.Controls.Add($numDelay,                                  1, 3)
-
-$lblTemplate = New-ThemedLabel -Text 'Name template'
-$options.Controls.Add($lblTemplate,  0, 4)
-$options.Controls.Add($txtTemplate,  1, 4)
-$options.SetColumnSpan($txtTemplate, 3)
-
-$lblExclude = New-ThemedLabel -Text 'Exclude regex'
-$options.Controls.Add($lblExclude,  0, 5)
-$options.Controls.Add($txtExclude,  1, 5)
-$options.SetColumnSpan($txtExclude, 3)
-
-$lblSkipExt = New-ThemedLabel -Text 'Skip extensions'
-$options.Controls.Add($lblSkipExt,  0, 6)
-$options.Controls.Add($txtSkipExt,  1, 6)
-
-$lblTranslit = New-ThemedLabel -Text 'Transliteration'
-$options.Controls.Add($lblTranslit, 2, 6)
-$options.Controls.Add($cmbTranslit, 3, 6)
-
-$lblExcludeFolders = New-ThemedLabel -Text 'Skip folders'
-$txtExcludeFolders = New-ThemedTextBox -Text ([string]$script:Settings.ExcludeFolders)
-$options.Controls.Add($lblExcludeFolders, 0, 7)
-$options.Controls.Add($txtExcludeFolders, 1, 7)
-$options.SetColumnSpan($txtExcludeFolders, 3)
-
-$lblParallel = New-ThemedLabel -Text 'Parallel requests'
-$options.Controls.Add($lblParallel, 0, 8)
-$options.Controls.Add($numParallel, 1, 8)
-$lblParallelNote = New-ThemedLabel -Text '1 is safest; Google may throttle above that.' -Subtle
-$options.Controls.Add($lblParallelNote, 2, 8)
-$options.SetColumnSpan($lblParallelNote, 2)
-
-$checkPanel = New-Object System.Windows.Forms.FlowLayoutPanel
-$checkPanel.FlowDirection = 'TopDown'
-$checkPanel.WrapContents  = $false
-$checkPanel.AutoSize      = $true
-$checkPanel.AutoSizeMode  = 'GrowAndShrink'
-$checkPanel.Margin        = New-Object System.Windows.Forms.Padding(8, 0, 0, 0)
-
-$chkFiles      = New-ThemedCheckBox -Text 'Include files'                  -Checked ([bool]$script:Settings.IncludeFiles)
-$chkFolders    = New-ThemedCheckBox -Text 'Include folders'                -Checked ([bool]$script:Settings.IncludeFolders)
-$chkRecurse    = New-ThemedCheckBox -Text 'Include subfolders'             -Checked ([bool]$script:Settings.Recurse)
-$chkHidden     = New-ThemedCheckBox -Text 'Include hidden and system'      -Checked ([bool]$script:Settings.IncludeHidden)
-$chkSkipTarget = New-ThemedCheckBox -Text 'Skip names already in target'   -Checked ([bool]$script:Settings.SkipIfTargetLang)
-$chkHide       = New-ThemedCheckBox -Text 'Hide unchanged rows'            -Checked ([bool]$script:Settings.HideUnchanged)
-$chkCsv        = New-ThemedCheckBox -Text 'Write CSV log on apply'         -Checked ([bool]$script:Settings.WriteCsvLog)
-$chkProtect    = New-ThemedCheckBox -Text 'Preserve release tags'          -Checked ([bool]$script:Settings.ProtectTags)
-$chkAutoSuffix = New-ThemedCheckBox -Text 'Auto-suffix collisions'         -Checked ([bool]$script:Settings.AutoSuffix)
-
-foreach ($check in @($chkFiles, $chkFolders, $chkRecurse, $chkHidden, $chkSkipTarget, $chkHide, $chkCsv, $chkProtect, $chkAutoSuffix)) {
-    [void]$checkPanel.Controls.Add($check)
+$script:OptionsRow = 0
+function Add-OptionsHeading {
+    param([string]$Text)
+    $heading = New-PlainLabel
+    $heading.Text      = $Text
+    $heading.AutoSize  = $true
+    $heading.Font      = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
+    $heading.ForeColor = $script:Theme.Foreground
+    $heading.BackColor = $script:Theme.Surface
+    $heading.Margin    = New-Object System.Windows.Forms.Padding(0, (Scale-Px 14), 0, (Scale-Px 6))
+    $row = $script:OptionsRow
+    $script:OptionsRow++
+    [void]$optionsPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $optionsPanel.Controls.Add($heading, 0, $row)
+    $optionsPanel.SetColumnSpan($heading, 4)
 }
-$options.Controls.Add($checkPanel, 4, 0)
-$options.SetRowSpan($checkPanel, 9)
+function Add-OptionsLine {
+    # Each line is a list of control / column / column-span triples.
+    param([object[]]$Cells)
+    $row = $script:OptionsRow
+    $script:OptionsRow++
+    [void]$optionsPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    for ($i = 0; $i + 2 -lt $Cells.Count; $i += 3) {
+        $control = $Cells[$i]
+        $column  = [int]$Cells[$i + 1]
+        $span    = [int]$Cells[$i + 2]
+        if ($control -is [System.Windows.Forms.CheckBox]) { $control.BackColor = $script:Theme.Surface }
+        $optionsPanel.Controls.Add($control, $column, $row)
+        if ($span -gt 1) { $optionsPanel.SetColumnSpan($control, $span) }
+    }
+}
+function New-OptionsCheckRow {
+    # Checkboxes one after another at their natural widths. The main grid's
+    # shared columns clipped a long caption whenever a neighbour column was
+    # wide, and equal-width columns left gaps; this row spans the full grid.
+    param([System.Windows.Forms.CheckBox[]]$Checks)
+    $rowPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $rowPanel.FlowDirection = 'LeftToRight'
+    $rowPanel.WrapContents  = $false
+    $rowPanel.AutoSize      = $true
+    $rowPanel.AutoSizeMode  = 'GrowAndShrink'
+    $rowPanel.Dock          = 'Top'
+    $rowPanel.BackColor     = $script:Theme.Surface
+    $rowPanel.Margin        = New-Object System.Windows.Forms.Padding(0)
+    foreach ($checkBox in $Checks) {
+        $checkBox.BackColor = $script:Theme.Surface
+        $checkBox.Margin    = New-Object System.Windows.Forms.Padding(0, (Scale-Px 3), (Scale-Px 10), (Scale-Px 3))
+        [void]$rowPanel.Controls.Add($checkBox)
+    }
+    return $rowPanel
+}
+
+$lblTemplateHint = New-PlainLabel
+$lblTemplateHint.Text      = 'Tokens: {translated} {original} {lang}. Leave blank for {translated}.'
+$lblTemplateHint.AutoSize  = $true
+$lblTemplateHint.Font      = New-Object System.Drawing.Font('Segoe UI', 8.75, [System.Drawing.FontStyle]::Regular)
+$lblTemplateHint.ForeColor = $script:Theme.Subtle
+$lblTemplateHint.BackColor = $script:Theme.Surface
+$lblTemplateHint.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 4))
+
+Add-OptionsHeading 'Translation'
+Add-OptionsLine @(
+    (New-ThemedLabel -Text 'Provider'), 0, 1, $cmbProvider, 1, 1,
+    (New-ThemedLabel -Text 'Request delay (ms)'), 2, 1, $numDelay, 3, 1
+)
+Add-OptionsLine @((New-ThemedLabel -Text 'DeepL key'), 0, 1, $txtApiKey, 1, 3)
+Add-OptionsLine @($chkBatch, 0, 4)
+Add-OptionsLine @($chkSkipTarget, 0, 4)
+Add-OptionsLine @($btnOpenGoogle, 0, 4)
+Add-OptionsLine @($lblGoogleHint, 0, 4)
+
+Add-OptionsHeading 'Names'
+Add-OptionsLine @(
+    (New-ThemedLabel -Text 'Capitalisation'), 0, 1, $cmbCase, 1, 1,
+    (New-ThemedLabel -Text 'Max name length'), 2, 1, $numMaxLen, 3, 1
+)
+Add-OptionsLine @((New-ThemedLabel -Text 'Name template'), 0, 1, $txtTemplate, 1, 3)
+Add-OptionsLine @($lblTemplateHint, 0, 4)
+Add-OptionsLine @($chkProtect, 0, 4)
+Add-OptionsLine @($chkAutoSuffix, 0, 4)
+
+Add-OptionsHeading 'What to scan'
+$optionsCheckRow = New-OptionsCheckRow @($chkFiles, $chkFolders, $chkRecurse, $chkHidden)
+Add-OptionsLine @($optionsCheckRow, 0, 4)
+Add-OptionsLine @(
+    (New-ThemedLabel -Text 'Max depth (0 = all)'), 0, 1, $numDepth, 1, 1,
+    (New-ThemedLabel -Text 'Skip extensions'), 2, 1, $txtSkipExt, 3, 1
+)
+Add-OptionsLine @((New-ThemedLabel -Text 'Skip folders'), 0, 1, $txtExcludeFolders, 1, 3)
+Add-OptionsLine @((New-ThemedLabel -Text 'Exclude regex'), 0, 1, $txtExclude, 1, 3)
+
+Add-OptionsHeading 'Output'
+Add-OptionsLine @($chkCsv, 0, 4)
 
 Write-BootLog 'options-built'
 
-# --- Row 0: simple/advanced switch ----------------------------------------
-# Simple mode is the drag-drop-and-translate flow: folder, the two languages,
-# a compact "Include" menu, the action buttons and the list. Everything else
-# stays in the options grid above. The source/target combos are the same two
-# objects in both modes - Set-UiMode reparents them, so settings, import and
-# reset keep working on one copy of the state.
-$modeRow = New-Object System.Windows.Forms.TableLayoutPanel
-$modeRow.Dock         = 'Fill'
-$modeRow.AutoSize     = $true
-$modeRow.AutoSizeMode = 'GrowAndShrink'
-$modeRow.ColumnCount  = 6
-$modeRow.RowCount     = 1
-$modeRow.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
-foreach ($columnWidth in @('Auto', 50, 'Auto', 50, 'Auto', 'Auto')) {
-    $style = if ($columnWidth -eq 'Auto') {
-        New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)
-    } else {
-        New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, [double]$columnWidth)
-    }
-    [void]$modeRow.ColumnStyles.Add($style)
-}
+# --- Row 2: languages -------------------------------------------------------
+$langRow = New-Object System.Windows.Forms.TableLayoutPanel
+$langRow.Dock         = 'Fill'
+$langRow.AutoSize     = $true
+$langRow.AutoSizeMode = 'GrowAndShrink'
+$langRow.ColumnCount  = 6
+$langRow.RowCount     = 1
+$langRow.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+[void]$langRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$langRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 36)))
+[void]$langRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$langRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$langRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 36)))
+[void]$langRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-$menuInclude = New-Object System.Windows.Forms.ContextMenuStrip
-$menuInclude.BackColor = $script:Theme.ControlBack
-$menuInclude.ForeColor = $script:Theme.ControlFore
-$menuIncFiles   = New-Object System.Windows.Forms.ToolStripMenuItem 'Include files'
-$menuIncFolders = New-Object System.Windows.Forms.ToolStripMenuItem 'Include folders'
-$menuIncRecurse = New-Object System.Windows.Forms.ToolStripMenuItem 'Include subfolders'
-$menuIncHidden  = New-Object System.Windows.Forms.ToolStripMenuItem 'Include hidden and system'
-foreach ($item in @($menuIncFiles, $menuIncFolders, $menuIncRecurse, $menuIncHidden)) {
-    $item.CheckOnClick = $true
-    [void]$menuInclude.Items.Add($item)
-}
-[void]$menuInclude.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$menuIncAdvanced = New-Object System.Windows.Forms.ToolStripMenuItem 'All options...'
-[void]$menuInclude.Items.Add($menuIncAdvanced)
+$btnSwap = New-AccentButton -Text 'Swap' -Accent $script:AccentNeutral -Width 60
+$btnSwap.Margin = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 12), 0)
+$btnSwap.Anchor = 'Left'
+$chkOffline.Anchor = 'Right'
+$chkOffline.BackColor = $script:Theme.Background
 
-$btnInclude = New-AccentButton -Text 'Include...' -Accent $script:AccentNeutral -Width 96 -FitText
-$btnInclude.ContextMenuStrip = $menuInclude
-$btnInclude.Add_Click({
-    $menuInclude.Show($btnInclude, (New-Object System.Drawing.Point(0, $btnInclude.Height)))
-})
-$menuIncAdvanced.Add_Click({ $chkAdvanced.Checked = $true })
+$langRow.Controls.Add($lblSource,   0, 0)
+$langRow.Controls.Add($cmbSource,   1, 0)
+$langRow.Controls.Add($btnSwap,     2, 0)
+$langRow.Controls.Add($lblTarget,   3, 0)
+$langRow.Controls.Add($cmbTarget,   4, 0)
+$langRow.Controls.Add($chkOffline,  5, 0)
 
-$chkAdvanced = New-ThemedCheckBox -Text 'Advanced' -Checked $false
-$chkAdvanced.Anchor = 'Right'
-
-$modeRow.Controls.Add($lblSource,   0, 0)
-$modeRow.Controls.Add($cmbSource,   1, 0)
-$modeRow.Controls.Add($lblTarget,   2, 0)
-$modeRow.Controls.Add($cmbTarget,   3, 0)
-$modeRow.Controls.Add($btnInclude,  4, 0)
-$modeRow.Controls.Add($chkAdvanced, 5, 0)
-
-# --- Row 2: actions -------------------------------------------------------
+# --- Row 3: actions ---------------------------------------------------------
 $actions = New-Object System.Windows.Forms.FlowLayoutPanel
 $actions.Dock         = 'Fill'
 $actions.AutoSize     = $true
 $actions.AutoSizeMode = 'GrowAndShrink'
 $actions.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
 
-$btnPreview = New-AccentButton -Text '&Preview translations' -Accent $script:AccentPrimary -Width 170 -FitText
-$btnApply   = New-AccentButton -Text '&Apply renames'        -Accent $script:AccentApply   -Width 150 -Disabled -FitText
-$btnUndo    = New-AccentButton -Text '&Undo last apply'      -Accent $script:AccentUndo    -Width 150 -Disabled -FitText
-$btnCancel  = New-AccentButton -Text 'Cancel'                -Accent $script:AccentNeutral -Width 100 -Disabled -FitText
-$btnClear   = New-AccentButton -Text 'C&lear list'           -Accent $script:AccentNeutral -Width 110 -FitText
-$btnGlossary = New-AccentButton -Text '&Help / Glossary'     -Accent $script:AccentNeutral -Width 150 -FitText
-$btnDefaults = New-AccentButton -Text 'De&faults'            -Accent $script:AccentNeutral -Width 110 -FitText
+$btnPreview = New-AccentButton -Text 'Preview translations' -Accent $script:AccentPrimary -Width 160
+$btnApply   = New-AccentButton -Text 'Apply renames'        -Accent $script:AccentApply   -Width 124 -Disabled
+$btnUndo    = New-AccentButton -Text 'Undo last apply'      -Accent $script:AccentUndo    -Width 132 -Disabled
+$btnCancel  = New-AccentButton -Text 'Cancel'               -Accent $script:AccentNeutral -Width 80  -Disabled
+$btnClear   = New-AccentButton -Text 'Clear list'           -Accent $script:AccentNeutral -Width 88
+$btnClear.Margin = New-Object System.Windows.Forms.Padding((Scale-Px 14), 0, 0, 0)
 
-foreach ($button in @($btnPreview, $btnApply, $btnUndo, $btnCancel, $btnClear, $btnGlossary, $btnDefaults)) {
+foreach ($button in @($btnPreview, $btnApply, $btnUndo, $btnCancel, $btnClear)) {
     [void]$actions.Controls.Add($button)
 }
 
-# --- Row 4: filter bar -----------------------------------------------------
+# --- Row 4: filter bar ------------------------------------------------------
 $filterRow = New-Object System.Windows.Forms.TableLayoutPanel
 $filterRow.Dock         = 'Fill'
 $filterRow.AutoSize     = $true
 $filterRow.AutoSizeMode = 'GrowAndShrink'
-$filterRow.ColumnCount  = 4
+$filterRow.ColumnCount  = 5
 $filterRow.RowCount     = 1
-$filterRow.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+$filterRow.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
 [void]$filterRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$filterRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$filterRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$filterRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$filterRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-$lblFind = New-ThemedLabel -Text 'Find'
+$lblFind = New-ThemedLabel -Text 'Find' -Subtle
 $txtFilter = New-ThemedTextBox
-$txtFilter.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 2), (Scale-Px 8), (Scale-Px 2))
+$txtFilter.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 2), (Scale-Px 10), (Scale-Px 2))
 $chkFailedOnly = New-ThemedCheckBox -Text 'Failed only' -Checked $false
 $chkConflictOnly = New-ThemedCheckBox -Text 'Conflicts only' -Checked $false
+$chkHide.BackColor = $script:Theme.Background
 
-$filterRow.Controls.Add($lblFind,          0, 0)
-$filterRow.Controls.Add($txtFilter,        1, 0)
-$filterRow.Controls.Add($chkFailedOnly,    2, 0)
-$filterRow.Controls.Add($chkConflictOnly,  3, 0)
+$filterRow.Controls.Add($lblFind,         0, 0)
+$filterRow.Controls.Add($txtFilter,       1, 0)
+$filterRow.Controls.Add($chkFailedOnly,   2, 0)
+$filterRow.Controls.Add($chkConflictOnly, 3, 0)
+$filterRow.Controls.Add($chkHide,         4, 0)
 
-# --- Row 5: results -------------------------------------------------------
+# --- Row 5: results ---------------------------------------------------------
 $lvResults = if ($script:InteropReady) {
     New-Object TranslateNames.BufferedListView
 } else {
@@ -3293,15 +4186,25 @@ $lvResults.HideSelection = $false
 $lvResults.BackColor     = $script:Theme.ControlBack
 $lvResults.ForeColor     = $script:Theme.ControlFore
 $lvResults.BorderStyle   = 'FixedSingle'
-$lvResults.Margin        = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
-[void]$lvResults.Columns.Add('Type', (Scale-Px 58))
-[void]$lvResults.Columns.Add('Lang', (Scale-Px 82))
-[void]$lvResults.Columns.Add('Location', (Scale-Px 140))
-[void]$lvResults.Columns.Add('Original name', (Scale-Px 210))
-[void]$lvResults.Columns.Add('New name', (Scale-Px 210))
-[void]$lvResults.Columns.Add('Status', (Scale-Px 90))
-[void]$lvResults.Columns.Add('Final target', (Scale-Px 220))
+$lvResults.Margin        = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+# Default widths total 740 logical pixels, so all seven columns (Status and
+# Final target included) fit inside the minimum window width.
+[void]$lvResults.Columns.Add('Type', (Scale-Px 62))
+[void]$lvResults.Columns.Add('Lang', (Scale-Px 56))
+[void]$lvResults.Columns.Add('Location', (Scale-Px 110))
+[void]$lvResults.Columns.Add('Original name', (Scale-Px 136))
+[void]$lvResults.Columns.Add('New name', (Scale-Px 136))
+[void]$lvResults.Columns.Add('Status', (Scale-Px 86))
+[void]$lvResults.Columns.Add('Final target', (Scale-Px 154))
 
+$script:ColumnFitExtra = 0
+$script:ColumnFillWidths = ''
+$script:ColumnFillLastWidth = 0
+$script:ColumnFitting = $false
+# ClientSizeChanged, not Resize: a vertical scrollbar appearing changes the
+# client width without changing the control size. ColumnWidthChanged is not
+# used: the header raises it after the width is set, which would wipe the fill.
+$lvResults.Add_ClientSizeChanged({ try { Update-ColumnFill } catch { } })
 $lvResults.VirtualMode = $true
 $script:ViewRows = New-Object System.Collections.Generic.List[System.Windows.Forms.ListViewItem]
 $script:RetrieveCount = 0
@@ -3316,7 +4219,7 @@ $lvResults.Add_RetrieveVirtualItem({
 $menu        = New-Object System.Windows.Forms.ContextMenuStrip
 $menu.BackColor = $script:Theme.ControlBack
 $menu.ForeColor = $script:Theme.ControlFore
-$menuEdit    = New-Object System.Windows.Forms.ToolStripMenuItem 'Edit new name...'
+$menuEdit    = New-Object System.Windows.Forms.ToolStripMenuItem 'Edit new name'
 $menuRevert  = New-Object System.Windows.Forms.ToolStripMenuItem 'Reset to translated name'
 $menuOpen    = New-Object System.Windows.Forms.ToolStripMenuItem 'Show in Explorer'
 $menuRemove  = New-Object System.Windows.Forms.ToolStripMenuItem 'Remove from queue'
@@ -3335,18 +4238,28 @@ $menuCopy.ShortcutKeyDisplayString   = 'Ctrl+C'
 $lvResults.ContextMenuStrip = $menu
 Write-BootLog 'list-built'
 
-# --- Rows 4-6: progress, status -------------------------------------------
-$progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Anchor  = 'Left,Right'
-$progress.Height  = (Scale-Px 12)
-$progress.Style   = 'Continuous'
-$progress.Margin  = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 4))
+# --- Rows 6-8: progress, status --------------------------------------------
+$progress = if ($script:InteropReady) {
+    New-Object TranslateNames.ModernProgressBar
+} else {
+    New-Object System.Windows.Forms.ProgressBar
+}
+$progress.Dock   = 'Fill'
+$progress.Height = (Scale-Px 8)
+$progress.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+if ($script:InteropReady) {
+    $progress.TrackColor  = $script:Theme.Border
+    $progress.BarColor    = $script:AccentPrimary
+    $progress.CornerRadius = [int](Scale-Px 4)
+} else {
+    $progress.Style = 'Continuous'
+}
 
 # Fixed label heights are a classic high-DPI clipping bug: derive them from the
 # font so the descenders always fit, and ellipsise instead of cutting words.
 $script:LineHeight = [int][Math]::Ceiling($form.Font.GetHeight())
 
-$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus = New-PlainLabel
 $lblStatus.Anchor       = 'Left,Right'
 $lblStatus.AutoSize     = $false
 $lblStatus.AutoEllipsis = $true
@@ -3355,18 +4268,18 @@ $lblStatus.TextAlign    = 'MiddleLeft'
 $lblStatus.ForeColor    = $script:Theme.Foreground
 $lblStatus.Text         = 'Drop a folder onto this window, or use Browse.'
 
-$lblHint = New-Object System.Windows.Forms.Label
+$lblHint = New-PlainLabel
 $lblHint.Anchor       = 'Left,Right'
 $lblHint.AutoSize     = $false
 $lblHint.AutoEllipsis = $true
 $lblHint.Height       = $script:LineHeight + (Scale-Px 2)
 $lblHint.TextAlign    = 'MiddleLeft'
 $lblHint.ForeColor    = $script:Theme.Subtle
-$lblHint.Text         = 'F5 preview  -  F1 help  -  Ctrl+F find  -  F2 edit  -  Del remove  -  Esc cancel'
+$lblHint.Text         = 'F5 preview  -  F1 help  -  F2 edit  -  Del remove  -  Esc cancel'
 
-$root.Controls.Add($modeRow,   0, 0)
-$root.Controls.Add($pathRow,   0, 1)
-$root.Controls.Add($options,   0, 2)
+$root.Controls.Add($headerRow, 0, 0)
+$root.Controls.Add($dropZone,  0, 1)
+$root.Controls.Add($langRow,   0, 2)
 $root.Controls.Add($actions,   0, 3)
 $root.Controls.Add($filterRow, 0, 4)
 $root.Controls.Add($lvResults, 0, 5)
@@ -3382,29 +4295,43 @@ $form.Controls.Add($root)
 $txtCellEdit = New-ThemedTextBox
 $txtCellEdit.Dock      = 'None'
 $txtCellEdit.Margin    = New-Object System.Windows.Forms.Padding(0)
+# AutoSize off so the box takes the exact cell height reported by the ListView
+# (the preferred height is two pixels taller than a list row at 150% DPI).
+$txtCellEdit.AutoSize  = $false
+$txtCellEdit.Font      = New-Object System.Drawing.Font('Segoe UI', 9.75, [System.Drawing.FontStyle]::Regular)
 $txtCellEdit.Visible   = $false
 $txtCellEdit.TabStop   = $false
 $txtCellEdit.AccessibleName = 'New name'
 $form.Controls.Add($txtCellEdit)
 Write-BootLog 'chrome-added'
 
-$tooltip.SetToolTip($txtPath,     'Folder to scan. Type a path and press Enter, pick a recent folder from the drop-down, or drag a folder onto the window.')
+$tooltip.SetToolTip($txtPath,     'Folder to scan. Type a path and press Enter, pick a recent folder from the drop-down, or drag folders or files onto the window.')
+$tooltip.SetToolTip($btnBrowse,   'Pick a folder to list its contents. Press Preview translations (F5) to translate.')
+$tooltip.SetToolTip($btnSwap,     'Trade the source and target languages.')
+$tooltip.SetToolTip($chkOffline,  'Only use cached translations. No network requests are sent; uncached names are marked Skipped (offline).')
 $tooltip.SetToolTip($txtTemplate, 'Tokens: {translated} {original} {lang}. Leave empty for {translated}. A template without {translated} gives every item the same name - the app warns before scanning.')
 $tooltip.SetToolTip($txtExclude,  'Case-insensitive .NET regex matched against the leaf name and the relative path. Example: ^node_modules[\\/]')
 $tooltip.SetToolTip($txtSkipExt,  'Extensions to leave alone, comma or space separated. Example: srt, nfo, jpg')
 $tooltip.SetToolTip($txtExcludeFolders, 'Folder names to skip (wildcards allowed), separated by semicolons. Whole subtrees are ignored. Clearing this makes the app recurse into node_modules, .git, $RECYCLE.BIN and similar folders - it warns before scanning.')
-$tooltip.SetToolTip($numDelay,    'Pause between live requests. Only applies on cache misses. Raise it if you hit HTTP 429.')
+$tooltip.SetToolTip($numDelay,    'Minimum gap between live requests. Raise it if the provider throttles.')
+$tooltip.SetToolTip($btnOpenGoogle, 'Opens translate.google.com in your browser with your current language pair. Translate a word there, then click Preview translations again. This often clears a Google throttle for this network.')
 $tooltip.SetToolTip($numMaxLen,   'Maximum length of the translated part of the name, before the extension.')
 $tooltip.SetToolTip($numDepth,    'How many folder levels below the selected folder to scan. 0 scans everything.')
-$tooltip.SetToolTip($numParallel, 'Live translation workers: 1 (default, safest) to 3. All workers share one request rate and one throttle gate, so raising this hides latency but never increases the request rate. Google may still rate-limit; the scan pauses and then stops with a clear message if it happens repeatedly.')
-$tooltip.SetToolTip($cmbTranslit, 'Romanise Japanese/Chinese/Korean/Cyrillic names. Append adds (romaji), Replace uses only the romanisation.')
+$tooltip.SetToolTip($chkBatch,    'Send up to 24 names per Google request instead of one. Falls back to single requests if a batch fails. DeepL and offline scans never batch.')
 $tooltip.SetToolTip($chkProtect,  'Keep release tags intact (S01E02, 1080p, x265, WEB-DL, [Group], ...) and translate only the title. Turn off to translate the whole name.')
 $tooltip.SetToolTip($chkAutoSuffix, 'On: a taken name becomes "Name (1)". Off: conflicting items are skipped and reported.')
 $tooltip.SetToolTip($txtApiKey,   'DeepL auth key. Keys ending in :fx use the free API endpoint. Not written to disk.')
 $tooltip.SetToolTip($chkHidden,   'Hidden and system entries are skipped by default. Reparse points are always skipped.')
 $tooltip.SetToolTip($btnUndo,     'Reverses the most recent apply, newest rename first. Survives restarts.')
-$tooltip.SetToolTip($btnGlossary, 'Quick guide, glossary syntax, keyboard shortcuts and file locations.')
-$tooltip.SetToolTip($btnDefaults, 'Restore the name template, skip folders, exclude regex and skip extensions to their default values.')
+$tooltip.SetToolTip($btnHelp,     'Quick guide, glossary editor, data locations and diagnostics.')
+$tooltip.SetToolTip($btnOptions,  'Provider, naming, filters and output settings.')
+$tooltip.SetToolTip($btnClear,    'Empty the list and queue. Nothing on disk is touched.')
+$tooltip.SetToolTip($btnPreview,  'Translate the queued names and build the rename plan (F5).')
+$tooltip.SetToolTip($btnApply,    'Rename the queued items. Every rename is journalled and can be undone.')
+$tooltip.SetToolTip($chkHide,     'Hide rows whose name stays the same. Applies to the list view only; Apply still uses the whole queue.')
+$tooltip.SetToolTip($chkFailedOnly,   'Show only rows whose translation failed.')
+$tooltip.SetToolTip($chkConflictOnly, 'Show only rows whose name collides with the disk or with another row.')
+$tooltip.SetToolTip($txtFilter,       'Search across type, language, location, names and status. Ctrl+F focuses this box.')
 
 #endregion
 
@@ -3439,115 +4366,193 @@ $form.Add_HandleCreated({
 
 #endregion
 
-#region ---------------------------------------------------------- Simple / advanced UI
+#region ---------------------------------------------------------- Options dialog
 
-# One switch, two layouts. Simple mode hides the options grid and the filter
-# bar (both AutoSize rows, so the list takes the freed space) and keeps the
-# folder box, the two languages, the Include menu and the action buttons.
+# One layout, one Options dialog. The window stays focused on the common flow;
+# provider, naming, filters and output settings are grouped in a modal dialog.
 
-$script:UserMode     = 'Simple'
-$script:ModeUpdating = $false
+$script:OptionsUpdating = $false
 
-function Update-IncludeLabel {
-    if (-not $btnInclude) { return }
-    $btnInclude.Text = Get-IncludeLabel -Files ([bool]$chkFiles.Checked) -Folders ([bool]$chkFolders.Checked)
-    $btnInclude.AccessibleName = $btnInclude.Text
-}
-
-function Update-IncludeMenu {
-    $menuIncFiles.Checked   = [bool]$chkFiles.Checked
-    $menuIncFolders.Checked = [bool]$chkFolders.Checked
-    $menuIncRecurse.Checked = [bool]$chkRecurse.Checked
-    $menuIncHidden.Checked  = [bool]$chkHidden.Checked
-    Update-IncludeLabel
-}
-
-# Called with the option that was just cleared. When that would leave neither
-# selected, the *other* one is turned on instead: one click switches between
-# files, folders and both, and "neither" is never reachable. Re-checking the
-# same box just looked like the click did nothing.
-function Assert-IncludeChoice {
-    param([string]$Cleared = 'files')
-    if ([bool]$chkFiles.Checked -or [bool]$chkFolders.Checked) { return }
-    if ($Cleared -eq 'files') {
-        $chkFolders.Checked = $true
-        Set-Status 'Switched to folders so something is included.'
-    } else {
-        $chkFiles.Checked = $true
-        Set-Status 'Switched to files so something is included.'
-    }
-}
-
-# Grow the window so the auto-sized chrome and a usable results list fit, then
-# pin MinimumSize so the bottom rows cannot be shrunk back into clipping. Runs
-# once on first show and again whenever the layout switches modes.
+# Make sure the saved window size fits the current display and pin a minimum
+# size that still holds every auto-sized row at the current DPI.
 function Update-WindowFit {
     try {
         $form.PerformLayout()
-        $heights = $root.GetRowHeights()
-        $fixedHeight = $root.Padding.Top + $root.Padding.Bottom
-        foreach ($index in @(0, 1, 2, 3, 4, 6, 7, 8)) { $fixedHeight += [int]$heights[$index] }
-        $neededHeight = $fixedHeight + (Scale-Px 170)
-        $actionsWidth = $actions.GetPreferredSize([System.Drawing.Size]::Empty).Width + $root.Padding.Horizontal
-        $neededWidth = [Math]::Max([int](Scale-Px 760), [int]$actionsWidth)
-
         $working = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
-        $maxWidth  = [Math]::Max((Scale-Px 400), $working.Width  - (Scale-Px 40))
-        $maxHeight = [Math]::Max((Scale-Px 320), $working.Height - (Scale-Px 60))
-        $newWidth  = [Math]::Min([Math]::Max($form.ClientSize.Width,  $neededWidth),  $maxWidth)
-        $newHeight = [Math]::Min([Math]::Max($form.ClientSize.Height, $neededHeight), $maxHeight)
-        if ($newWidth -ne $form.ClientSize.Width -or $newHeight -ne $form.ClientSize.Height) {
-            $form.ClientSize = New-Object System.Drawing.Size($newWidth, $newHeight)
-        }
-
         $frameWidth  = $form.Width - $form.ClientSize.Width
         $frameHeight = $form.Height - $form.ClientSize.Height
-        $form.MinimumSize = New-Object System.Drawing.Size(
-            ($neededWidth + $frameWidth),
-            ($neededHeight + $frameHeight))
+        $minW = [Math]::Min((Scale-Px 820), [Math]::Max((Scale-Px 480), $working.Width - $frameWidth - (Scale-Px 40)))
+        $minH = [Math]::Min((Scale-Px 560), [Math]::Max((Scale-Px 360), $working.Height - $frameHeight - (Scale-Px 60)))
+        $form.MinimumSize = New-Object System.Drawing.Size(($minW + $frameWidth), ($minH + $frameHeight))
+        $maxW = [Math]::Max($minW, $working.Width - $frameWidth - (Scale-Px 20))
+        $maxH = [Math]::Max($minH, $working.Height - $frameHeight - (Scale-Px 40))
+        $newW = [Math]::Min([Math]::Max($form.ClientSize.Width, $minW), $maxW)
+        $newH = [Math]::Min([Math]::Max($form.ClientSize.Height, $minH), $maxH)
+        if ($newW -ne $form.ClientSize.Width -or $newH -ne $form.ClientSize.Height) {
+            $form.ClientSize = New-Object System.Drawing.Size($newW, $newH)
+        }
     } catch { }
 }
 
-function Set-UiMode {
-    param([string]$Mode, [switch]$Persist, [switch]$NoFit)
+function New-OptionsDialog {
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text            = "$script:AppName - Options"
+    $dialog.FormBorderStyle = 'Sizable'
+    $dialog.StartPosition   = 'CenterParent'
+    $dialog.MinimizeBox     = $false
+    $dialog.MaximizeBox     = $false
+    $dialog.ShowInTaskbar   = $false
+    $dialog.KeyPreview      = $true
+    $dialog.BackColor       = $script:Theme.Surface
+    $dialog.ForeColor       = $script:Theme.Foreground
+    $dialog.Font            = $form.Font
+    $dialog.ClientSize      = New-Object System.Drawing.Size((Scale-Px 700), (Scale-Px 670))
+    $dialog.MinimumSize     = New-Object System.Drawing.Size((Scale-Px 580), (Scale-Px 380))
 
-    $advanced = ([string]$Mode -eq 'Advanced')
-    $script:UserMode = if ($advanced) { 'Advanced' } else { 'Simple' }
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Dock        = 'Fill'
+    $layout.ColumnCount = 1
+    $layout.RowCount    = 2
+    $layout.BackColor   = $script:Theme.Surface
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-    # Languages and limits keep the same homes in both modes: the languages in
-    # the top band (as in Simple) and the two limits in the grid's right column.
-    # Simple mode only hides the grid, so nothing has to move between modes.
+    $content = New-Object System.Windows.Forms.Panel
+    $content.Dock       = 'Fill'
+    $content.AutoScroll = $true
+    $content.BackColor  = $script:Theme.Surface
+    $content.Padding    = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 6), (Scale-Px 16), (Scale-Px 8))
+    $content.Name       = 'OptionsContent'
 
-    $options.Visible    = $advanced
-    $filterRow.Visible  = $advanced
-    $btnInclude.Visible = -not $advanced
-    $lblHint.Text = if ($advanced) {
-        'F5 preview  -  F1 help  -  Ctrl+F find  -  F2 edit  -  Del remove  -  Esc cancel'
-    } else {
-        'Drop a folder here  -  F5 preview  -  F1 help  -  Esc cancel'
-    }
+    $optionsPanel.Dock = 'Top'
+    $content.Controls.Add($optionsPanel)
 
-    # Keep the checkbox in step with the mode without re-entering this function.
-    $script:ModeUpdating = $true
+    $footer = New-Object System.Windows.Forms.TableLayoutPanel
+    $footer.Name         = 'OptionsFooter'
+    $footer.Dock         = 'Fill'
+    $footer.AutoSize     = $true
+    $footer.AutoSizeMode = 'GrowAndShrink'
+    $footer.ColumnCount  = 2
+    $footer.RowCount     = 1
+    $footer.BackColor    = $script:Theme.Surface
+    $footer.Padding      = New-Object System.Windows.Forms.Padding((Scale-Px 16), (Scale-Px 8), (Scale-Px 16), (Scale-Px 12))
+    [void]$footer.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$footer.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $leftButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+    $leftButtons.Dock         = 'Fill'
+    $leftButtons.AutoSize     = $true
+    $leftButtons.AutoSizeMode = 'GrowAndShrink'
+    $leftButtons.WrapContents = $false
+    $leftButtons.Margin       = New-Object System.Windows.Forms.Padding(0)
+    $optsExport = New-AccentButton -Text 'Export...'       -Accent $script:AccentNeutral -Width 72
+    $optsImport = New-AccentButton -Text 'Import...'       -Accent $script:AccentNeutral -Width 72
+    $optsReset  = New-AccentButton -Text 'Reset defaults'  -Accent $script:AccentNeutral -Width 100
+    $optsExport.Add_Click({ Export-SettingsFile })
+    $optsImport.Add_Click({ [void](Import-SettingsFile) })
+    $optsReset.Add_Click({ [void](Reset-AllSettings) })
+    foreach ($button in @($optsExport, $optsImport, $optsReset)) { [void]$leftButtons.Controls.Add($button) }
+
+    $rightButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+    $rightButtons.Dock         = 'Fill'
+    $rightButtons.AutoSize     = $true
+    $rightButtons.AutoSizeMode = 'GrowAndShrink'
+    $rightButtons.WrapContents = $false
+    $rightButtons.Margin       = New-Object System.Windows.Forms.Padding(0)
+    $optsClose = New-AccentButton -Text 'Close' -Accent $script:AccentPrimary -Width 80
+    $optsClose.Margin = New-Object System.Windows.Forms.Padding(0)
+    $optsClose.Add_Click({ param($sender, $e) $sender.FindForm().Close() })
+    [void]$rightButtons.Controls.Add($optsClose)
+
+    $footer.Controls.Add($leftButtons,  0, 0)
+    $footer.Controls.Add($rightButtons, 1, 0)
+    $layout.Controls.Add($content, 0, 0)
+    $layout.Controls.Add($footer,  0, 1)
+    $dialog.Controls.Add($layout)
+    $dialog.AcceptButton = $optsClose
+    $dialog.CancelButton = $optsClose
+    $dialog.Add_KeyDown({
+        param($sender, $e)
+        if ($e.KeyCode -eq 'Escape') { $sender.Close(); $e.Handled = $true }
+    })
+    $dialog.Add_Shown({
+        param($sender, $e)
+        if ($script:InteropReady -and $script:IsDark) {
+            [TranslateNames.Native]::SetDarkTitleBar($sender.Handle, $true)
+        }
+        # Fit the dialog to its content and to the display. The content area
+        # scrolls on a small screen; the footer stays reachable.
+        try {
+            $working = [System.Windows.Forms.Screen]::FromControl($sender).WorkingArea
+            $frameW = $sender.Width - $sender.ClientSize.Width
+            $frameH = $sender.Height - $sender.ClientSize.Height
+            $maxClientW = [Math]::Max((Scale-Px 420), $working.Width - $frameW - (Scale-Px 24))
+            $maxClientH = [Math]::Max((Scale-Px 320), $working.Height - $frameH - (Scale-Px 24))
+            $minClientW = [Math]::Max((Scale-Px 420), $sender.MinimumSize.Width - $frameW)
+            $minClientH = [Math]::Max((Scale-Px 320), $sender.MinimumSize.Height - $frameH)
+            $hostPanel = $optionsPanel.Parent
+            $keyPanel = $null
+            if ($hostPanel -and $hostPanel.Parent) {
+                foreach ($child in $hostPanel.Parent.Controls) {
+                    if ($child.Name -eq 'OptionsFooter') { $keyPanel = $child; break }
+                }
+            }
+            # The What-to-scan row cannot shrink below its captions, so the
+            # window minimum width follows that row.
+            if ($hostPanel -and $optionsCheckRow -and $chkHidden) {
+                # The last checkbox's right edge is the width the row really needs.
+                $rowOuterW = $chkHidden.Right + $chkHidden.Margin.Right + $hostPanel.Padding.Horizontal + $frameW + (Scale-Px 8)
+                if ($rowOuterW -gt $sender.MinimumSize.Width) {
+                    $sender.MinimumSize = New-Object System.Drawing.Size($rowOuterW, $sender.MinimumSize.Height)
+                }
+                $minClientW = [Math]::Max($minClientW, [Math]::Min(($rowOuterW - $frameW), $maxClientW))
+            }
+            $newW = [Math]::Min([Math]::Max($sender.ClientSize.Width, $minClientW), $maxClientW)
+            if ($newW -ne $sender.ClientSize.Width) {
+                $sender.ClientSize = New-Object System.Drawing.Size($newW, $sender.ClientSize.Height)
+            }
+            if ($hostPanel -and $keyPanel) {
+                # Whole content plus footer: no dead space, no hidden rows. A few
+                # passes, because losing the scrollbar gives the content more width.
+                for ($pass = 0; $pass -lt 4; $pass++) {
+                    $sender.PerformLayout()
+                    $hostPanel.PerformLayout()
+                    $keyPanel.PerformLayout()
+                    $optionsPanel.PerformLayout()
+                    $needed = $hostPanel.Padding.Top + $optionsPanel.Height + $hostPanel.Padding.Bottom + $keyPanel.Height + (Scale-Px 14)
+                    $wantH = [Math]::Min([Math]::Max($needed, $minClientH), $maxClientH)
+                    if ($wantH -eq $sender.ClientSize.Height) { break }
+                    $sender.ClientSize = New-Object System.Drawing.Size($sender.ClientSize.Width, $wantH)
+                }
+            }
+            if ($sender.Owner -and $sender.StartPosition -eq 'CenterParent') {
+                $sender.Location = New-Object System.Drawing.Point(
+                    ($sender.Owner.Left + [int](($sender.Owner.Width - $sender.Width) / 2)),
+                    ($sender.Owner.Top + [int](($sender.Owner.Height - $sender.Height) / 2)))
+            }
+        } catch { }
+    })
+    return $dialog
+}
+
+function Detach-OptionsPanel {
+    # The option panel belongs to the main window, not the dialog: detach it so
+    # disposing the dialog cannot dispose the option controls.
+    if ($optionsPanel.Parent) { $optionsPanel.Parent.Controls.Remove($optionsPanel) }
+}
+
+function Show-OptionsDialog {
+    $dialog = New-OptionsDialog
     try {
-        if ($chkAdvanced.Checked -ne $advanced) { $chkAdvanced.Checked = $advanced }
+        [void]$dialog.ShowDialog($form)
     } finally {
-        $script:ModeUpdating = $false
-    }
-
-    Update-IncludeMenu
-    if (-not $NoFit) {
-        $form.PerformLayout()
-        Update-WindowFit
-    }
-    if ($Persist) {
+        Detach-OptionsPanel
         Save-CurrentSettings
-        Set-Status $(if ($advanced) { 'Advanced mode - every option is visible.' } else { 'Simple mode - Advanced shows every option.' })
+        $dialog.Dispose()
     }
 }
 
-# Drop a folder and translate: Simple mode starts the preview on the folder the
-# user deliberately picked (drop, Browse, typed path). Apply stays a click.
 #endregion
 
 #region ---------------------------------------------------------- Status and rows
@@ -3875,7 +4880,7 @@ function Show-InputDialog {
     $dialog.ForeColor       = $script:Theme.Foreground
     $dialog.Font            = $form.Font
 
-    $label = New-Object System.Windows.Forms.Label
+    $label = New-PlainLabel
     $label.Text      = $Prompt
     $label.Location  = New-Object System.Drawing.Point((Scale-Px 14), (Scale-Px 14))
     $label.Size      = New-Object System.Drawing.Size((Scale-Px 532), (Scale-Px 50))
@@ -3938,11 +4943,123 @@ function Select-FolderDialog {
     }
 }
 
-# Help / Glossary / Info. One window so the glossary button answers "what does
-# this app do", explains the syntax and shows where everything lives.
-function New-HelpDialog {
+# Glossary editor. Works on a copy of the loaded terms; edits reach disk only
+# when the user clicks Save glossary.
+$script:GlossaryEditTerms   = New-Object System.Collections.Generic.List[object]
+$script:GlossaryListView    = $null
+$script:GlossarySourceBox   = $null
+$script:GlossaryTargetBox   = $null
+$script:GlossaryCaseBox     = $null
+$script:GlossaryStatus      = $null
+$script:GlossaryDialogSaved = $false
+
+function Initialize-GlossaryEditor {
+    param([object[]]$Terms = @())
+    $script:GlossaryEditTerms = New-Object System.Collections.Generic.List[object]
+    foreach ($term in @($Terms)) {
+        if ($null -eq $term) { continue }
+        $source = [string]$term.Source
+        $target = [string]$term.Target
+        if ([string]::IsNullOrWhiteSpace($source) -or [string]::IsNullOrWhiteSpace($target)) { continue }
+        $script:GlossaryEditTerms.Add([pscustomobject]@{
+            Source        = $source
+            Target        = $target
+            CaseSensitive = [bool]$term.CaseSensitive
+        })
+    }
+}
+
+function Update-GlossaryEditorView {
+    param([int]$SelectIndex = -1)
+    if (-not $script:GlossaryListView) { return }
+    $list = $script:GlossaryListView
+    $list.BeginUpdate()
+    try {
+        $list.Items.Clear()
+        foreach ($term in $script:GlossaryEditTerms) {
+            $item = New-Object System.Windows.Forms.ListViewItem([string]$term.Source)
+            [void]$item.SubItems.Add([string]$term.Target)
+            [void]$item.SubItems.Add($(if ($term.CaseSensitive) { 'yes' } else { 'no' }))
+            [void]$list.Items.Add($item)
+        }
+    } finally {
+        $list.EndUpdate()
+    }
+    if ($SelectIndex -ge 0 -and $SelectIndex -lt $list.Items.Count) {
+        $list.SelectedItems.Clear()
+        $list.Items[$SelectIndex].Selected = $true
+        $list.Items[$SelectIndex].Focused = $true
+        $list.EnsureVisible($SelectIndex)
+    }
+}
+
+function Set-GlossaryEditorFields {
+    param([int]$Index)
+    $source = ''; $target = ''; $case = $false
+    if ($Index -ge 0 -and $Index -lt $script:GlossaryEditTerms.Count) {
+        $term = $script:GlossaryEditTerms[$Index]
+        $source = [string]$term.Source
+        $target = [string]$term.Target
+        $case = [bool]$term.CaseSensitive
+    }
+    if ($script:GlossarySourceBox) { $script:GlossarySourceBox.Text = $source }
+    if ($script:GlossaryTargetBox) { $script:GlossaryTargetBox.Text = $target }
+    if ($script:GlossaryCaseBox) { $script:GlossaryCaseBox.Checked = $case }
+}
+
+function Set-GlossaryEditorStatus {
+    param([string]$Text)
+    if ($script:GlossaryStatus) { $script:GlossaryStatus.Text = $Text }
+}
+
+function Add-GlossaryEditorTerm {
+    # Add or update one term (same source and case mode = same term).
+    param([string]$Source, [string]$Target, [bool]$CaseSensitive = $false)
+    $source = $Source.Trim()
+    $target = $Target.Trim()
+    if (-not $source -or -not $target) { return -1 }
+    $index = -1
+    for ($i = 0; $i -lt $script:GlossaryEditTerms.Count; $i++) {
+        $existing = $script:GlossaryEditTerms[$i]
+        if ([string]::Equals([string]$existing.Source, $source, [System.StringComparison]::OrdinalIgnoreCase) -and [bool]$existing.CaseSensitive -eq $CaseSensitive) {
+            $index = $i
+            break
+        }
+    }
+    if ($index -ge 0) {
+        $script:GlossaryEditTerms[$index].Source = $source
+        $script:GlossaryEditTerms[$index].Target = $target
+    } else {
+        $script:GlossaryEditTerms.Add([pscustomobject]@{ Source = $source; Target = $target; CaseSensitive = $CaseSensitive })
+        $index = $script:GlossaryEditTerms.Count - 1
+    }
+    Update-GlossaryEditorView -SelectIndex $index
+    Set-GlossaryEditorFields -Index $index
+    Set-GlossaryEditorStatus ('{0} term(s) - not saved yet' -f $script:GlossaryEditTerms.Count)
+    return $index
+}
+
+function Remove-GlossaryEditorTerm {
+    param([int]$Index)
+    if ($Index -lt 0 -or $Index -ge $script:GlossaryEditTerms.Count) { return $false }
+    $script:GlossaryEditTerms.RemoveAt($Index)
+    $next = if ($Index -lt $script:GlossaryEditTerms.Count) { $Index } else { $script:GlossaryEditTerms.Count - 1 }
+    Update-GlossaryEditorView -SelectIndex $next
+    Set-GlossaryEditorFields -Index $next
+    Set-GlossaryEditorStatus ('{0} term(s) - not saved yet' -f $script:GlossaryEditTerms.Count)
+    return $true
+}
+
+function Save-GlossaryEdits {
+    param([string]$Path = $script:GlossaryPath)
+    $preamble = Get-GlossaryPreamble -Path $Path
+    Save-GlossaryTerms -Path $Path -Terms ($script:GlossaryEditTerms.ToArray()) -Preamble $preamble
+    return $true
+}
+
+function New-GlossaryDialog {
     $dialog = New-Object System.Windows.Forms.Form
-    $dialog.Text            = "$script:AppName $script:AppVersion - Help / Glossary"
+    $dialog.Text            = "$script:AppName - Glossary"
     $dialog.FormBorderStyle = 'Sizable'
     $dialog.StartPosition   = 'CenterParent'
     $dialog.MinimizeBox     = $false
@@ -3951,8 +5068,235 @@ function New-HelpDialog {
     $dialog.BackColor       = $script:Theme.Background
     $dialog.ForeColor       = $script:Theme.Foreground
     $dialog.Font            = $form.Font
-    $dialog.ClientSize      = New-Object System.Drawing.Size((Scale-Px 980), (Scale-Px 660))
-    $dialog.MinimumSize     = New-Object System.Drawing.Size((Scale-Px 720), (Scale-Px 460))
+    $dialog.ClientSize      = New-Object System.Drawing.Size((Scale-Px 680), (Scale-Px 520))
+    $dialog.MinimumSize     = New-Object System.Drawing.Size((Scale-Px 540), (Scale-Px 400))
+
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Dock        = 'Fill'
+    $layout.ColumnCount = 1
+    $layout.RowCount    = 4
+    $layout.Padding     = New-Object System.Windows.Forms.Padding((Scale-Px 14))
+    $layout.BackColor   = $script:Theme.Background
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $listView = New-Object System.Windows.Forms.ListView
+    $listView.Dock          = 'Fill'
+    $listView.View          = 'Details'
+    $listView.FullRowSelect = $true
+    $listView.MultiSelect   = $false
+    $listView.HideSelection = $false
+    $listView.GridLines     = $false
+    $listView.BorderStyle   = 'FixedSingle'
+    $listView.BackColor     = $script:Theme.ControlBack
+    $listView.ForeColor     = $script:Theme.ControlFore
+    $listView.Margin        = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+    [void]$listView.Columns.Add('Source', (Scale-Px 220))
+    [void]$listView.Columns.Add('Target', (Scale-Px 220))
+    [void]$listView.Columns.Add('Case-sensitive', (Scale-Px 100))
+    $script:GlossaryListView = $listView
+
+    $hint = New-PlainLabel
+    $hint.Text      = 'Terms replace whole words after translation, longest first. Case-sensitive terms match only that exact casing.'
+    $hint.AutoSize  = $false
+    $hint.Dock      = 'Fill'
+    $hint.Height    = (Scale-Px 34)
+    $hint.ForeColor = $script:Theme.Subtle
+    $hint.BackColor = $script:Theme.Background
+    $hint.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+
+    $fields = New-Object System.Windows.Forms.TableLayoutPanel
+    $fields.Dock         = 'Fill'
+    $fields.AutoSize     = $true
+    $fields.AutoSizeMode = 'GrowAndShrink'
+    $fields.ColumnCount  = 4
+    $fields.RowCount     = 2
+    $fields.BackColor    = $script:Theme.Background
+    $fields.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+    [void]$fields.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$fields.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+    [void]$fields.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$fields.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+    [void]$fields.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$fields.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $lblSource = New-ThemedLabel -Text 'Source word(s)'
+    $lblTarget = New-ThemedLabel -Text 'Target word(s)'
+    $sourceBox = New-ThemedTextBox
+    $targetBox = New-ThemedTextBox
+    $sourceBox.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), (Scale-Px 12), (Scale-Px 4))
+    $targetBox.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), 0, (Scale-Px 4))
+    $script:GlossarySourceBox = $sourceBox
+    $script:GlossaryTargetBox = $targetBox
+
+    $caseBox = New-ThemedCheckBox -Text 'Case-sensitive' -Checked $false
+    $caseBox.BackColor = $script:Theme.Background
+    $script:GlossaryCaseBox = $caseBox
+
+    $status = New-PlainLabel
+    $status.Text      = ''
+    $status.AutoSize  = $false
+    $status.Dock      = 'Fill'
+    $status.AutoEllipsis = $true
+    $status.TextAlign = 'MiddleRight'
+    $status.ForeColor = $script:Theme.Subtle
+    $status.BackColor = $script:Theme.Background
+    $status.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 0, 0)
+    $script:GlossaryStatus = $status
+
+    $fields.Controls.Add($lblSource, 0, 0)
+    $fields.Controls.Add($sourceBox, 1, 0)
+    $fields.Controls.Add($lblTarget, 2, 0)
+    $fields.Controls.Add($targetBox, 3, 0)
+    $fields.Controls.Add($caseBox,   0, 1)
+    $fields.SetColumnSpan($caseBox, 2)
+    $fields.Controls.Add($status,    2, 1)
+    $fields.SetColumnSpan($status, 2)
+
+    $actions = New-Object System.Windows.Forms.TableLayoutPanel
+    $actions.Dock         = 'Fill'
+    $actions.AutoSize     = $true
+    $actions.AutoSizeMode = 'GrowAndShrink'
+    $actions.ColumnCount  = 2
+    $actions.RowCount     = 1
+    $actions.BackColor    = $script:Theme.Background
+    $actions.Margin       = New-Object System.Windows.Forms.Padding(0)
+    [void]$actions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$actions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $leftActions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $leftActions.Dock         = 'Fill'
+    $leftActions.AutoSize     = $true
+    $leftActions.AutoSizeMode = 'GrowAndShrink'
+    $leftActions.WrapContents = $false
+    $leftActions.Margin       = New-Object System.Windows.Forms.Padding(0)
+
+    $rightActions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $rightActions.Dock         = 'Fill'
+    $rightActions.AutoSize     = $true
+    $rightActions.AutoSizeMode = 'GrowAndShrink'
+    $rightActions.WrapContents = $false
+    $rightActions.Margin       = New-Object System.Windows.Forms.Padding(0)
+
+    $btnAddOrUpdate = New-AccentButton -Text 'Add / Update' -Accent $script:AccentPrimary -Width 112
+    $btnRemove      = New-AccentButton -Text 'Remove'       -Accent $script:AccentNeutral -Width 84
+    $btnClearFields = New-AccentButton -Text 'Clear fields' -Accent $script:AccentNeutral -Width 100
+    $btnSave        = New-AccentButton -Text 'Save glossary' -Accent $script:AccentApply -Width 116
+    $btnCancel      = New-AccentButton -Text 'Cancel'       -Accent $script:AccentNeutral -Width 80
+    $btnCancel.Margin = New-Object System.Windows.Forms.Padding(0)
+    foreach ($button in @($btnAddOrUpdate, $btnRemove, $btnClearFields)) { [void]$leftActions.Controls.Add($button) }
+    foreach ($button in @($btnSave, $btnCancel)) { [void]$rightActions.Controls.Add($button) }
+
+    $actions.Controls.Add($leftActions,  0, 0)
+    $actions.Controls.Add($rightActions, 1, 0)
+
+    $layout.Controls.Add($listView, 0, 0)
+    $layout.Controls.Add($hint,     0, 1)
+    $layout.Controls.Add($fields,   0, 2)
+    $layout.Controls.Add($actions,  0, 3)
+    $dialog.Controls.Add($layout)
+
+    $listView.Add_SelectedIndexChanged({
+        param($sender, $e)
+        if ($sender.SelectedIndices.Count -gt 0) {
+            Set-GlossaryEditorFields -Index ([int]$sender.SelectedIndices[0])
+        }
+    })
+    $listView.Add_KeyDown({
+        param($sender, $e)
+        if ($e.KeyCode -eq 'Delete' -and $sender.SelectedIndices.Count -gt 0) {
+            [void](Remove-GlossaryEditorTerm -Index ([int]$sender.SelectedIndices[0]))
+            $e.Handled = $true
+        }
+    })
+    $btnAddOrUpdate.Add_Click({
+        $source = if ($script:GlossarySourceBox) { $script:GlossarySourceBox.Text } else { '' }
+        $target = if ($script:GlossaryTargetBox) { $script:GlossaryTargetBox.Text } else { '' }
+        if ([string]::IsNullOrWhiteSpace($source) -or [string]::IsNullOrWhiteSpace($target)) {
+            Set-GlossaryEditorStatus 'Enter both a source and a target.'
+            return
+        }
+        $case = [bool]($script:GlossaryCaseBox -and $script:GlossaryCaseBox.Checked)
+        [void](Add-GlossaryEditorTerm -Source $source -Target $target -CaseSensitive $case)
+    })
+    $btnRemove.Add_Click({
+        $index = -1
+        if ($script:GlossaryListView -and $script:GlossaryListView.SelectedIndices.Count -gt 0) {
+            $index = [int]$script:GlossaryListView.SelectedIndices[0]
+        }
+        if ($index -lt 0) { Set-GlossaryEditorStatus 'Select a term to remove.'; return }
+        [void](Remove-GlossaryEditorTerm -Index $index)
+    })
+    $btnClearFields.Add_Click({
+        if ($script:GlossaryListView) { $script:GlossaryListView.SelectedItems.Clear() }
+        Set-GlossaryEditorFields -Index -1
+        Set-GlossaryEditorStatus ('{0} term(s)' -f $script:GlossaryEditTerms.Count)
+        if ($script:GlossarySourceBox) { $script:GlossarySourceBox.Focus() }
+    })
+    $btnSave.Add_Click({
+        param($sender, $e)
+        try {
+            Save-GlossaryEdits | Out-Null
+            $script:GlossaryDialogSaved = $true
+            $sender.FindForm().Close()
+        } catch {
+            Set-GlossaryEditorStatus ("Could not save: " + $_.Exception.Message)
+        }
+    })
+    $btnCancel.Add_Click({ param($sender, $e) $sender.FindForm().Close() })
+    $dialog.Add_KeyDown({
+        param($sender, $e)
+        if ($e.KeyCode -eq 'Escape') { $sender.Close(); $e.Handled = $true }
+    })
+    $dialog.Add_Shown({
+        param($sender, $e)
+        if ($script:InteropReady -and $script:IsDark) {
+            [TranslateNames.Native]::SetDarkTitleBar($sender.Handle, $true)
+        }
+        if ($script:GlossarySourceBox) { $script:GlossarySourceBox.Focus() }
+    })
+    return $dialog
+}
+
+function Show-GlossaryDialog {
+    param([object[]]$Terms = @())
+    Initialize-GlossaryEditor -Terms $Terms
+    $script:GlossaryDialogSaved = $false
+    $dialog = New-GlossaryDialog
+    try {
+        Update-GlossaryEditorView
+        Set-GlossaryEditorFields -Index -1
+        Set-GlossaryEditorStatus ('{0} term(s)' -f $script:GlossaryEditTerms.Count)
+        [void]$dialog.ShowDialog($form)
+    } finally {
+        $script:GlossaryListView  = $null
+        $script:GlossarySourceBox = $null
+        $script:GlossaryTargetBox = $null
+        $script:GlossaryCaseBox   = $null
+        $script:GlossaryStatus    = $null
+        $dialog.Dispose()
+    }
+    return [bool]$script:GlossaryDialogSaved
+}
+
+# Help / Info. One window for the quick guide, the glossary entry point, data
+# locations and diagnostics.
+function New-HelpDialog {
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text            = "$script:AppName $script:AppVersion - Help"
+    $dialog.FormBorderStyle = 'Sizable'
+    $dialog.StartPosition   = 'CenterParent'
+    $dialog.MinimizeBox     = $false
+    $dialog.ShowInTaskbar   = $false
+    $dialog.KeyPreview      = $true
+    $dialog.BackColor       = $script:Theme.Background
+    $dialog.ForeColor       = $script:Theme.Foreground
+    $dialog.Font            = $form.Font
+    $dialog.ClientSize      = New-Object System.Drawing.Size((Scale-Px 900), (Scale-Px 600))
+    $dialog.MinimumSize     = New-Object System.Drawing.Size((Scale-Px 700), (Scale-Px 440))
 
     $about = @(
         ("Version: " + $script:AppVersion)
@@ -3962,251 +5306,167 @@ function New-HelpDialog {
         ''
         'Data folder:'
         ('  ' + $script:DataDir)
+        ('  settings.json      - window, provider, naming and filter settings')
+        ('  glossary.csv       - ' + $script:GlossaryPath)
+        ('  cache.json         - cached translations (safe to delete)')
+        ('  undo-journal.jsonl - undo history for Apply renames')
+        ('  translate-names.log - diagnostics written by Preview and Apply')
         ''
-        'Files:'
-        ('  settings.json  ' + $script:SettingsPath)
-        ('  cache.json     ' + $script:CachePath)
-        ('  glossary.csv   ' + $script:GlossaryPath)
-        ('  journal        ' + $script:JournalPath)
-        ''
+        ('Languages available: ' + $script:LangMap.Count)
         ('Glossary terms loaded: ' + @($script:Glossary).Count)
-        ('Undo batches pending: ' + @($script:UndoBatches).Count)
-        ('Rows currently in the preview: ' + $script:PreviewItems.Count)
         ''
-        'Portable mode: create an empty TranslateNames.portable file next to'
-        'TranslateNames.exe, or start with -Portable. Data then lives in'
-        'TranslateNamesData\ beside the exe.'
-    ) -join [Environment]::NewLine
+        'Command line:'
+        '  TranslateNamesApp.ps1 [-Path <folder>] [-Help]'
+        '  TranslateNamesApp.ps1 -Plan <folder> [-To <language>] [-From <language>]'
+        '  TranslateNamesApp.ps1 -SelfTest [-DataDir <folder>]'
+        '  TranslateNamesApp.ps1 -SmokeTest [-Path <folder>]'
+        ''
+        'This is a single PowerShell script. LaxisFilenamesTranslator.exe only embeds it.'
+        'Settings and logs stay in the data folder above; nothing is uploaded'
+        'except the names sent to the selected translation provider.'
+    )
 
     $sections = @(
         [pscustomobject]@{ Title = 'Quick start'; Body = @'
-The window has two layouts. Simple (the default) shows the folder box, the two
-languages, an "Include..." menu, the buttons and the results. Tick "Advanced"
-for every option at once; the choice is remembered. In Simple mode a folder you
-pick on purpose - a drop, Browse, a recent folder, or a typed path plus Enter -
-starts the preview immediately.
+1. Drop a folder or files onto the window (or click Browse...). The list
+   fills at once - nothing is sent anywhere yet.
+2. Check From and To. Auto-Detect guesses the source language per name.
+3. Click Preview translations (F5). Each row shows its new name, status
+   and final target.
+4. Edit any new name in place (double-click or F2), then click
+   Apply renames.
+5. Renamed too much? Click Undo last apply. It reverses one apply batch.
 
-1. Browse to a folder, pick a recent one from the drop-down, or drag a folder
-   onto the window. Drag as many folders or files as you like: everything you
-   drop is queued together, and a file inside a dropped folder is not counted
-   twice.
-2. Pick source and target languages. Auto-Detect works for most cases.
-3. Press "Preview translations" (F5) and wait for the rows.
-4. Review "New name" and "Final target". Double-click the new name (or press
-   F2) to edit it right in the list: Enter or Tab saves and moves to the next
-   row, Shift+Tab to the previous one, Esc abandons the change.
-   Delete drops a row from the queue.
-5. Press "Apply renames" and confirm.
-6. If anything looks wrong, press "Undo last apply". It works across restarts.
-
-Nothing on disk changes until you press Apply.
+Nothing on disk changes before Apply renames. Clear list only empties the
+window. "Offline (cached only)" translates from the cache and never sends
+a network request.
 '@ }
-        [pscustomobject]@{ Title = 'Preview and apply'; Body = @'
-Preview only builds a plan. Before Apply, every target path is resolved:
+        [pscustomobject]@{ Title = 'Preview, apply and undo'; Body = @'
+Preview translates the queued names and builds the rename plan. Names
+already in the target language are skipped when "Skip names already in the
+target language" is on. Rows that would collide show "Conflict"; with
+auto-suffix on they become "Name (1)", otherwise they are skipped.
 
-- two items translating to the same name get " (1)", " (2)", ...
-  (or are skipped when "Auto-suffix collisions" is off);
-- a name that already exists on disk is suffixed or blocked, never silently
-  overwritten;
-- rename chains such as A -> B while B -> C are reordered so B moves first;
-- children are renamed before their parent folder;
-- case-only renames go through a temporary name so NTFS accepts them.
+Apply renames deepest paths first, so children move before their parent
+folder. Every rename is written to the undo journal; Undo last apply
+replays one apply batch in reverse. If something blocks a rename (a file is
+open, a name is taken), the row keeps its old name and the status says why.
+Apply can also write a CSV log (Options > Output).
 
-The "Final target" column shows the leaf each row will really get.
-
-The results list is virtualized: with 20,000 rows only the visible ones are
-painted, so scrolling and filtering stay responsive. Filter and sort operate on
-the model; Apply always uses the whole queue.
+Cancel stops the running scan or apply. Names already finished stay in
+place and stay journalled, so Undo covers them.
 '@ }
-        [pscustomobject]@{ Title = 'Undo and safety'; Body = @'
-Every rename is appended to the undo journal BEFORE the file is moved, so a
-crash or power cut cannot lose the trail. Locations:
+        [pscustomobject]@{ Title = 'Options'; Body = @'
+Options (top right) holds everything that is not part of the daily flow:
 
-  %LOCALAPPDATA%\TranslateNames\undo-journal.jsonl
-  (portable: <exe folder>\TranslateNamesData\undo-journal.jsonl)
+Translation  Provider (Google or DeepL), DeepL key, request delay,
+             Batch Google requests, Skip names already in the target language,
+             Open Google Translate (test or clear a Google block).
+Names        Capitalisation, name template, max length, release tags,
+             auto-suffix.
+What to scan include files, folders, subfolders and hidden items; max depth;
+             skip extensions; skip folders; exclude regex.
+Output       Write a CSV rename log on apply.
 
-Undo restores the newest batch first. Older finished batches stay on disk, so
-pressing Undo again can revert the previous apply as well. Failed renames keep
-their entries pending. A partial undo never pretends to have restored
-everything.
-
-Closing during a scan cancels it; closing during Apply asks first.
-'@ }
-        [pscustomobject]@{ Title = 'Name template'; Body = @'
-The template builds the new base name. Tokens:
-
-  {translated}   the translated title
-  {original}     the original base name
-  {lang}         detected source language code
-
-Examples:
-  {translated}
-  {translated} [{original}]
-  {original} - {translated}
-
-Leave it blank to use {translated}. The original extension is always kept.
-Invalid characters are replaced and long names truncated. A template without
-{translated} gives every item the same base name - the app warns before it
-scans.
-'@ }
-        [pscustomobject]@{ Title = 'Skip folders and filters'; Body = @'
-Skip folders: semicolon-separated folder-name globs, for example
-  node_modules;.git;.svn;.hg;$RECYCLE.BIN;System Volume Information;Vendor;*.bak
-A matching folder and its whole subtree are not scanned. Clearing the field
-lets the app walk into version-control and package folders; it warns first.
-
-Exclude regex: case-insensitive .NET regex tested against the leaf name and
-the relative path, for example ^node_modules[\\/] or \.git$.
-
-Skip extensions: comma or space separated, for example srt, nfo, jpg.
-Max depth: 0 means everything below the chosen folder; 1 means direct children.
-Include hidden and system: reparse points (junctions, symlinks) are always
-skipped.
+Name template tokens: {translated} {original} {lang}. Leave the template
+empty to use {translated}. "Batch Google requests" sends up to 24 names per
+request and falls back to single requests when a batch is refused. DeepL and
+offline scans never batch. Export, Import and Reset defaults live at the
+bottom of the Options dialog.
 '@ }
         [pscustomobject]@{ Title = 'Glossary'; Body = @'
-The glossary keeps names and terms that must not be translated, and can force
-a specific translation.
+glossary.csv maps source words to fixed target words:
 
-File:
-  %LOCALAPPDATA%\TranslateNames\glossary.csv
-  (portable: <exe folder>\TranslateNamesData\glossary.csv)
+  source,target,case
+  Amaterasu,Shrine Light,no
+  NASA,NASA,yes
 
-One term per line:
-  Source,Target[,CaseSensitive]
+Terms match whole words after translation, longest first. "case = yes"
+matches only that exact casing. Use "Edit glossary..." below or edit
+glossary.csv by hand: quoted fields and commas inside quotes are supported.
+The next Preview loads the saved file.
 
-Examples:
-  One Piece,One Piece,false
-  Nakama,Crewmate,false
-  Senpai,Senpai,true
-
-Lines starting with # are comments. The third column is optional; 1/true/yes
-means match case exactly. An exact match on a translatable segment wins; other
-terms are substituted in the translated text. Longer terms win over shorter
-ones that start with them ("Show Name" beats "Show"), and a substitution is
-never substituted again in the same name. The file is reloaded before every
-preview, and the button below opens it in Notepad.
+Press F1 for this window at any time. "Copy diagnostics" puts version,
+paths, provider state and the latest log lines on the clipboard.
 '@ }
-        [pscustomobject]@{ Title = 'Languages and providers'; Body = @'
-Google uses the free web endpoint and needs no key. On large trees it can
-throttle; raise "Request delay ms" if many requests fail.
-
-DeepL needs an auth key (not written to disk). Keys ending in :fx use the free
-api-free endpoint.
-
-Parallel requests: 1 (default, safest) to 3. All workers share one request
-rate (Request delay applies between any two requests in the whole scan) and
-one throttle gate, so raising this hides latency but never increases the
-request rate. If the provider answers 429/503, an HTML page or an empty body,
-the scan pauses with exponential backoff (about 5s, 10s, 20s); a fourth event
-within two minutes stops the scan and keeps everything cached for a later
-retry. No proxy tricks are used.
-
-Transliteration (Google only):
-  Off      - keep the provider output
-  Append   - add the romanisation in brackets when the result is still CJK
-  Replace  - use only the romanisation (for example target = same language)
-
-Preserve release tags keeps S01E02, 1080p, x265, WEB-DL, [Group], 第3話 and
-similar tags intact and translates only the title. Turning it off translates
-the whole name.
-'@ }
-        [pscustomobject]@{ Title = 'Keyboard and mouse'; Body = @'
-F5              start preview
-F2              edit the selected row's new name in place
+        [pscustomobject]@{ Title = 'Keyboard shortcuts'; Body = @'
+F5              preview translations
+F1              open this help
+F2              edit the selected row's new name
 Enter / Tab     in the editor: save and move to the next row
 Shift+Tab       in the editor: save and move to the previous row
 Esc             in the editor: abandon the change
+                otherwise: cancel the scan/apply, or clear the Find box
 Delete          remove selected rows from the queue
 Ctrl+A          select all rows
 Ctrl+C          copy selected rows
-Esc             cancel the running scan or apply (or clear the Find box)
-F1              open this help
 Ctrl+Z          undo the last apply
 Ctrl+F          focus the Find box
 Ctrl+D          copy diagnostics to the clipboard
-
-Double-click a row        edit its new name
-Right-click a row         edit / reset / reveal / remove / copy / export
-Drag a folder onto the window   load that folder
 '@ }
-        [pscustomobject]@{ Title = 'Tests and diagnostics'; Body = @'
-Offline self-test (113 checks, no network):
-  TranslateNames.exe -SelfTest
-  powershell -File TranslateNamesApp.ps1 -SelfTest
+        [pscustomobject]@{ Title = 'Providers and troubleshooting'; Body = @'
+Google   No key needed. Batch requests are split automatically; if a batch
+         is refused the app returns to single requests.
+DeepL    Needs an auth key (Options). Keys ending in :fx use the free API
+         endpoint. The app maps its language names to DeepL codes.
 
-Dry run without renaming, with or without translation:
-  TranslateNames.exe -Plan "D:\SomeFolder" -NoNetwork -PlanOut plan.csv
-  (GUI-subsystem exe: use Start-Process -Wait in scripts)
-
-Failure suite (corpus, locked files, crash-kill, long paths):
-  Run-CorpusTests.ps1   - see TESTING.md
-
-Logs: rename-log-*.csv in the data folder, when "Write CSV log" is enabled.
-Version snapshots: <data folder>\versions\TranslateNamesApp-<version>.ps1
-'@ }
-        [pscustomobject]@{ Title = 'Filtering the list'; Body = @'
-The filter bar above the results changes only what you see; Apply still uses
-the whole queue.
-
-  Find            substring match across type, language, location, original
-                  name, new name and status (case-insensitive).
-  Failed only     translation failures, errors and missing rows.
-  Conflicts only  rows whose new name collides with another row or with a
-                  file already on disk.
-
-Ctrl+F focuses the Find box. Press Esc while the Find box has focus to clear
-it. The status line shows "showing N" when a filter hides rows.
-'@ }
-        [pscustomobject]@{ Title = 'Settings and diagnostics'; Body = @'
-Settings live in %LOCALAPPDATA%\TranslateNames\settings.json
-(portable: TranslateNamesData\settings.json). They are saved when you start a
-preview and when the window closes.
-
-Buttons at the bottom of this window:
-  Export settings   save every option to a JSON file (the API key is never
-                    saved or exported).
-  Import settings   load such a file and apply it to the window.
-  Reset settings    restore all shipped defaults. Cache, glossary and the undo
-                    journal are not touched.
-  Copy diagnostics  version, display scale, paths, current options, row and
-                    undo counts plus recent warnings - ideal for a bug report.
-
-Recent folders: the Folder box is a drop-down; the last eight folders are
-remembered. Type a path and press Enter to load it.
+429, quota or a "Sorry" page  Translation stops at once. Cached names stay.
+                               Click Yes to open Google Translate, translate
+                               a word in the browser, then Preview again.
+                               Options > Open Google Translate opens it too.
+503, timeouts, empty replies  The scan pauses with backoff (5s, 10s, 20s).
+                               A fourth event within two minutes stops it.
+HTML reply                    Treated as fatal; nothing is renamed.
+"Stopped:" in the status bar  Read the message; failed rows cannot be applied.
+Offline (cached only)         Uncached names are marked Skipped (offline).
+No names in the list          Check the Find box and the three filter boxes.
 '@ }
     )
-    $sections += [pscustomobject]@{ Title = 'About this install'; Body = $about }
+
+    $sections += [pscustomobject]@{ Title = 'About this install'; Body = ($about -join [Environment]::NewLine) }
 
     $layout = New-Object System.Windows.Forms.TableLayoutPanel
     $layout.Dock        = 'Fill'
     $layout.ColumnCount = 2
     $layout.RowCount    = 2
-    $layout.Padding     = New-Object System.Windows.Forms.Padding((Scale-Px 10))
-    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, (Scale-Px 200))))
-    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $layout.Padding     = New-Object System.Windows.Forms.Padding((Scale-Px 12))
+    $layout.BackColor   = $script:Theme.Background
     [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
     [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
     $sectionList = New-Object System.Windows.Forms.ListBox
-    $sectionList.Dock        = 'Fill'
-    $sectionList.BorderStyle = 'FixedSingle'
-    $sectionList.BackColor   = $script:Theme.ControlBack
-    $sectionList.ForeColor   = $script:Theme.ControlFore
+    $sectionList.Dock           = 'Fill'
+    $sectionList.BorderStyle    = 'FixedSingle'
+    $sectionList.BackColor      = $script:Theme.ControlBack
+    $sectionList.ForeColor      = $script:Theme.ControlFore
     $sectionList.IntegralHeight = $false
-    $sectionList.Margin      = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 8), (Scale-Px 8))
+    $sectionList.Margin         = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 10), (Scale-Px 10))
     foreach ($section in $sections) { [void]$sectionList.Items.Add($section.Title) }
+    # The list column follows the widest section title, so no title is cut at
+    # 100% scaling or with a different UI font.
+    $titleWidth = 0
+    foreach ($section in $sections) {
+        # Measure with the dialog font: the list is not parented yet, so its
+        # own Font is still the smaller system default.
+        $measured = [System.Windows.Forms.TextRenderer]::MeasureText($section.Title, $dialog.Font).Width
+        if ($measured -gt $titleWidth) { $titleWidth = $measured }
+    }
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, [Math]::Max((Scale-Px 190), ($titleWidth + (Scale-Px 24))))))
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 
-    $bodyBox = New-Object System.Windows.Forms.RichTextBox
+    # A plain multi-line TextBox (not RichTextBox): the help text is plain
+    # monospace text, and RichTextBox does not paint in DrawToBitmap captures.
+    $bodyBox = New-Object System.Windows.Forms.TextBox
+    $bodyBox.Multiline   = $true
     $bodyBox.Dock        = 'Fill'
     $bodyBox.ReadOnly    = $true
-    $bodyBox.BorderStyle = 'None'
+    $bodyBox.BorderStyle = 'FixedSingle'
     $bodyBox.BackColor   = $script:Theme.ControlBack
     $bodyBox.ForeColor   = $script:Theme.ControlFore
     $bodyBox.Font        = New-Object System.Drawing.Font('Consolas', 9.75, [System.Drawing.FontStyle]::Regular)
     $bodyBox.WordWrap    = $true
     $bodyBox.ScrollBars  = 'Vertical'
-    $bodyBox.DetectUrls  = $false
-    $bodyBox.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+    $bodyBox.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
 
     $sectionList.Add_SelectedIndexChanged({
         param($sender, $e)
@@ -4217,7 +5477,7 @@ remembered. Type a path and press Enter to load it.
         }
     })
     $script:HelpSections = $sections
-    $script:HelpBodyBox = $bodyBox
+    $script:HelpBodyBox  = $bodyBox
     $startIndex = 0
     if ($env:TRANSLATENAMES_SMOKE_HELP_INDEX) {
         try {
@@ -4230,32 +5490,31 @@ remembered. Type a path and press Enter to load it.
 
     $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
     $buttons.Dock          = 'Fill'
-    $buttons.FlowDirection = 'LeftToRight'
-    # The six captions need ~940px. Wrapping lets the row use a second line in a
-    # narrow window instead of running off the right edge, where the last two
-    # buttons (Import/Reset settings) used to be cut off and unreachable.
-    $buttons.WrapContents  = $true
     $buttons.AutoSize      = $true
     $buttons.AutoSizeMode  = 'GrowAndShrink'
+    $buttons.FlowDirection = 'LeftToRight'
+    $buttons.WrapContents  = $true
+    $buttons.Margin        = New-Object System.Windows.Forms.Padding(0)
 
-    # No Close button: the title-bar X and Esc both close the window.
-    $btnOpenGloss = New-AccentButton -Text 'Open glossary file' -Accent $script:AccentNeutral -Width 160
-    $btnOpenData  = New-AccentButton -Text 'Open data folder' -Accent $script:AccentNeutral -Width 150
-    $btnCopyDiag  = New-AccentButton -Text 'Copy diagnostics' -Accent $script:AccentNeutral -Width 150
-    $btnExportSet = New-AccentButton -Text 'Export settings' -Accent $script:AccentNeutral -Width 140
-    $btnImportSet = New-AccentButton -Text 'Import settings' -Accent $script:AccentNeutral -Width 140
-    $btnResetSet  = New-AccentButton -Text 'Reset settings' -Accent $script:AccentNeutral -Width 140
+    $btnGlossary  = New-AccentButton -Text 'Edit glossary...'  -Accent $script:AccentPrimary -Width 124
+    $btnOpenData  = New-AccentButton -Text 'Open data folder' -Accent $script:AccentNeutral -Width 136
+    $btnCopyDiag  = New-AccentButton -Text 'Copy diagnostics' -Accent $script:AccentNeutral -Width 136
 
+    $btnGlossary.Add_Click({
+        try {
+            $current = Import-Glossary
+            if (Show-GlossaryDialog -Terms $current) {
+                $script:Glossary = Import-Glossary
+                $script:GlossaryRevision++
+            }
+        } catch {
+            [void](Show-Message -Text ("Could not open the glossary: " + $_.Exception.Message) -Title 'Glossary' -Icon 'Warning')
+        }
+    })
     $btnOpenData.Add_Click({
         try {
             Initialize-DataDir
             Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $script:DataDir)
-        } catch { }
-    })
-    $btnOpenGloss.Add_Click({
-        try {
-            if (-not (Test-Path -LiteralPath $script:GlossaryPath)) { $null = Import-Glossary }
-            Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $script:GlossaryPath)
         } catch { }
     })
     $btnCopyDiag.Add_Click({
@@ -4263,18 +5522,9 @@ remembered. Type a path and press Enter to load it.
             [void](Show-Message -Text 'Diagnostics copied to the clipboard.' -Title 'Diagnostics' -Icon 'Information')
         }
     })
-    $btnExportSet.Add_Click({ Export-SettingsFile })
-    $btnImportSet.Add_Click({
-        if (Import-SettingsFile) { $btnImportSet.FindForm().Close() }
-    })
-    $btnResetSet.Add_Click({
-        if (Reset-AllSettings) { $btnResetSet.FindForm().Close() }
-    })
 
-    $script:HelpButtons = @($btnOpenGloss, $btnOpenData, $btnCopyDiag, $btnExportSet, $btnImportSet, $btnResetSet)
-    foreach ($button in $script:HelpButtons) {
-        [void]$buttons.Controls.Add($button)
-    }
+    $script:HelpButtons = @($btnGlossary, $btnOpenData, $btnCopyDiag)
+    foreach ($button in $script:HelpButtons) { [void]$buttons.Controls.Add($button) }
 
     $layout.Controls.Add($sectionList, 0, 0)
     $layout.Controls.Add($bodyBox,     1, 0)
@@ -4417,11 +5667,21 @@ function Complete-Scan {
     Save-TranslationCacheIfChanged
     Set-Progress 1 1
     Set-BusyState -Busy $false
+    $script:ScanNotice = ''
     Update-Counts
 
     if ($fatal) {
         Set-Status "Stopped: $fatal"
-        [void](Show-Message -Text $fatal -Title 'Translation stopped' -Icon 'Warning')
+        $providerNow = if ($cmbProvider) { [string]$cmbProvider.SelectedItem } else { [string]$script:Settings.Provider }
+        if (Test-GoogleThrottleStop -Provider $providerNow -Message $fatal) {
+            $prompt = $fatal + [Environment]::NewLine + [Environment]::NewLine +
+                'Google is blocking translation from this network for now. Open Google Translate in your browser, translate one word or sentence there, then click Preview translations again in this app.' + [Environment]::NewLine + [Environment]::NewLine +
+                'Yes = open Google Translate in your browser      No = close'
+            $answer = Show-Message -Text $prompt -Title 'Google Translate is throttling this network' -Buttons 'YesNo' -Icon 'Warning'
+            if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { [void](Open-GoogleTranslate) }
+        } else {
+            [void](Show-Message -Text $fatal -Title 'Translation stopped' -Icon 'Warning')
+        }
     } elseif ($cancelled) {
         Set-Status ("Cancelled after {0} item(s)." -f $script:PreviewItems.Count)
     } elseif ($listOnly) {
@@ -4430,8 +5690,8 @@ function Complete-Scan {
 
     if ($script:Warnings.Count -gt 0) {
         $lblStatus.Text += "  |  $($script:Warnings.Count) warning(s)"
-        $tooltip.SetToolTip($lblStatus, (($script:Warnings | Select-Object -First 20) -join [Environment]::NewLine))
     }
+    $tooltip.SetToolTip($lblStatus, (($script:Warnings | Select-Object -First 20) -join [Environment]::NewLine))
 
     $script:Context = $null
 }
@@ -4450,7 +5710,17 @@ function Receive-WorkerMessages {
                 $script:ScanTotal = [int]$message.Value
                 if ($script:ScanTotal -eq 0) { Set-Status 'Nothing matched the current filters.' }
             }
-            'Status' { Set-Status ([string]$message.Text) }
+            'Status' {
+                $statusText = [string]$message.Text
+                if ($statusText -match '^Provider busy') {
+                    # Backoff notice: keep it visible on the progress line instead
+                    # of letting the next "Translating x of y" overwrite it.
+                    $script:ScanNotice = $statusText
+                    $tooltip.SetToolTip($lblStatus, $statusText)
+                } elseif (-not $script:ScanNotice) {
+                    Set-Status $statusText
+                }
+            }
             'Warn'   { $script:Warnings.Add([string]$message.Text) }
             'Item'   {
                 $row = New-PreviewRow $message
@@ -4468,7 +5738,9 @@ function Receive-WorkerMessages {
 
     if ($script:ScanTotal -gt 0 -and -not $script:ScanFinished) {
         Set-Progress $script:ScanProcessed $script:ScanTotal
-        Set-Status ("Translating {0} of {1}..." -f $script:ScanProcessed, $script:ScanTotal)
+        $progressText = "Translating {0} of {1}..." -f $script:ScanProcessed, $script:ScanTotal
+        if ($script:ScanNotice) { $progressText += "  |  $($script:ScanNotice)" }
+        Set-Status $progressText
     }
 
     if ($script:ScanFinished) { Complete-Scan }
@@ -4518,7 +5790,7 @@ function Start-Scan {
     param([switch]$ListOnly)
 
     # One job at a time. A second scan would replace the context the running
-    # workers still publish to and leave them unreachable.
+    # worker still publishes to and leave it unreachable.
     if ($script:Context -or $script:Job) { return }
     $rootPath = $txtPath.Text.Trim().Trim('"')
     # A queued multi-selection wins over the folder box; otherwise the box is the
@@ -4548,7 +5820,7 @@ function Start-Scan {
         }
     }
     if (-not $chkFiles.Checked -and -not $chkFolders.Checked) {
-        [void](Show-Message -Text 'Enable "Include files", "Include folders", or both.' -Title 'Nothing to scan' -Icon 'Warning')
+        [void](Show-Message -Text 'Enable "Include files", "Include folders", or both in Options.' -Title 'Nothing to scan' -Icon 'Warning')
         return
     }
     if ($txtExclude.Text) {
@@ -4565,8 +5837,10 @@ function Start-Scan {
         [void](Show-Message -Text 'Pick a real target language. Auto-detect only makes sense as a source.' -Title 'Invalid target' -Icon 'Warning')
         return
     }
-    if (-not $ListOnly -and ([string]$cmbProvider.SelectedItem) -eq 'DeepL' -and [string]::IsNullOrWhiteSpace($txtApiKey.Text)) {
-        [void](Show-Message -Text 'DeepL needs an auth key. Paste one, or switch the provider back to Google.' -Title 'No API key' -Icon 'Warning')
+    $offlineMode = [bool]$chkOffline.Checked
+    $batchMode   = [bool]$chkBatch.Checked
+    if (-not $ListOnly -and -not $offlineMode -and ([string]$cmbProvider.SelectedItem) -eq 'DeepL' -and [string]::IsNullOrWhiteSpace($txtApiKey.Text)) {
+        [void](Show-Message -Text 'DeepL needs an auth key. Open Options and paste one, or switch the provider back to Google.' -Title 'No API key' -Icon 'Warning')
         return
     }
 
@@ -4608,6 +5882,7 @@ function Start-Scan {
     $script:ScanTotal = 0
     $script:ScanProcessed = 0
     $script:ScanFinished = $false
+    $script:ScanNotice = ''
     $script:SortColumn = -1
     $script:FinalPlan = @()
     $script:PlanIndex = $null
@@ -4654,14 +5929,14 @@ function Start-Scan {
         FatalError       = $null
         Total            = 0
         ProtectTags      = [bool]$chkProtect.Checked
-        Transliteration  = [string]$cmbTranslit.SelectedItem
         Glossary         = @($script:Glossary)
-        NoNetwork        = $false
+        NoNetwork        = [bool]$offlineMode
+        BatchRequests    = [bool]$batchMode
+        BatchDisabled    = $false
         ConsecutiveFailures = 0
         Lock             = (New-Object object)
         Processed        = 0
-        WorkersRemaining = 0
-        ParallelRequests = [int]$numParallel.Value
+        WorkersRemaining = 1
         NextRequestAt    = [DateTime]::MinValue
         ThrottleCount    = 0
         ThrottleUntil    = [DateTime]::MinValue
@@ -4670,26 +5945,25 @@ function Start-Scan {
         LastThrottleReason = ''
     })
 
-    $parallelCount = [Math]::Max(1, [Math]::Min(3, [int]$numParallel.Value))
+    # One worker, one queue: batch requests already remove most of the
+    # round-trip latency, so parallel workers only added throttle races.
     $script:Workers = @()
-    $script:Context.WorkersRemaining = $parallelCount
+    $script:Context.WorkersRemaining = 1
     try {
-        for ($workerIndex = 0; $workerIndex -lt $parallelCount; $workerIndex++) {
-            $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-            $workerRunspace = [runspacefactory]::CreateRunspace($sessionState)
-            try { $workerRunspace.ApartmentState = 'MTA' } catch { }
-            try { $workerRunspace.ThreadOptions = 'ReuseThread' } catch { }
-            $workerRunspace.Open()
+        $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        $workerRunspace = [runspacefactory]::CreateRunspace($sessionState)
+        try { $workerRunspace.ApartmentState = 'MTA' } catch { }
+        try { $workerRunspace.ThreadOptions = 'ReuseThread' } catch { }
+        $workerRunspace.Open()
 
-            $workerPowerShell = [powershell]::Create()
-            $workerPowerShell.Runspace = $workerRunspace
-            [void]$workerPowerShell.AddScript($script:ScanWorker.ToString()).AddArgument($script:Context).AddArgument($workerIndex).AddArgument($parallelCount)
-            $workerHandle = $workerPowerShell.BeginInvoke()
-            $script:Workers += [pscustomobject]@{
-                PowerShell = $workerPowerShell
-                Runspace   = $workerRunspace
-                Handle     = $workerHandle
-            }
+        $workerPowerShell = [powershell]::Create()
+        $workerPowerShell.Runspace = $workerRunspace
+        [void]$workerPowerShell.AddScript($script:ScanWorker.ToString()).AddArgument($script:Context).AddArgument(0).AddArgument(1)
+        $workerHandle = $workerPowerShell.BeginInvoke()
+        $script:Workers += [pscustomobject]@{
+            PowerShell = $workerPowerShell
+            Runspace   = $workerRunspace
+            Handle     = $workerHandle
         }
     } catch {
         if ($script:Context) { $script:Context.Cancel = $true }
@@ -4700,7 +5974,8 @@ function Start-Scan {
     }
 
     Set-BusyState -Busy $true -Activity 'Scan'
-    Set-Status 'Scanning folder...'
+    if ($offlineMode -and -not $ListOnly) { Set-Status 'Scanning folder (offline - cached names only)...' }
+    else { Set-Status 'Scanning folder...' }
     $timerDrain.Start()
 }
 
@@ -5006,7 +6281,18 @@ function Start-UndoJob {
 
 function Get-CurrentSettings {
     $columnWidths = @()
-    if ($lvResults) { $columnWidths = @($lvResults.Columns | ForEach-Object { [int]$_.Width }) }
+    if ($lvResults) {
+        $columnWidths = @($lvResults.Columns | ForEach-Object { [int]$_.Width })
+        # Save the user's widths, not the temporary fill of the last column.
+        if ($script:ColumnFitExtra -gt 0 -and $columnWidths.Count -gt 0) {
+            $lastIndex = $columnWidths.Count - 1
+            $sig = ($columnWidths -join ',')
+            $lastUntouched = ([int]$columnWidths[$lastIndex] -eq [int]$script:ColumnFillLastWidth)
+            if ($sig -eq $script:ColumnFillWidths -or $lastUntouched) {
+                $columnWidths[$lastIndex] = [Math]::Max((Scale-Px 30), ([int]$columnWidths[$lastIndex] - [int]$script:ColumnFitExtra))
+            }
+        }
+    }
     return @{
         SourceLanguage   = [string]$cmbSource.SelectedItem
         TargetLanguage   = [string]$cmbTarget.SelectedItem
@@ -5018,18 +6304,17 @@ function Get-CurrentSettings {
         DelayMs          = [int]$numDelay.Value
         MaxNameLength    = [int]$numMaxLen.Value
         MaxDepth         = [int]$numDepth.Value
-        ParallelRequests = [int]$numParallel.Value
         IncludeFiles     = [bool]$chkFiles.Checked
         IncludeFolders   = [bool]$chkFolders.Checked
         Recurse          = [bool]$chkRecurse.Checked
         IncludeHidden    = [bool]$chkHidden.Checked
         SkipIfTargetLang = [bool]$chkSkipTarget.Checked
         HideUnchanged    = [bool]$chkHide.Checked
-        UiMode           = [string]$script:UserMode
+        BatchRequests    = [bool]$chkBatch.Checked
+        Offline          = [bool]$chkOffline.Checked
         WriteCsvLog      = [bool]$chkCsv.Checked
         ProtectTags      = [bool]$chkProtect.Checked
         AutoSuffix       = [bool]$chkAutoSuffix.Checked
-        Transliteration  = [string]$cmbTranslit.SelectedItem
         ExcludeFolders   = [string]$txtExcludeFolders.Text
         LastFolder       = [string]$txtPath.Text
         RecentFolders    = @($script:RecentFolders)
@@ -5078,6 +6363,38 @@ function Apply-ColumnWidths {
     }
 }
 
+function Update-ColumnFill {
+    # Let the last column take the unused width of the list. Without it the
+    # header stops at the last column and leaves a blank strip beside the
+    # scrollbar, which showed as a white block in dark mode.
+    if ($script:ColumnFitting -or -not $lvResults -or $lvResults.Columns.Count -eq 0) { return }
+    $script:ColumnFitting = $true
+    try {
+        $last = $lvResults.Columns[$lvResults.Columns.Count - 1]
+        $sig = (@($lvResults.Columns | ForEach-Object { [int]$_.Width }) -join ',')
+        if ($script:ColumnFitExtra -gt 0) {
+            # Remove the old fill only while the last width is still ours: a
+            # manual resize must become the new base, not stack on the fill.
+            if ($sig -eq $script:ColumnFillWidths -or $last.Width -eq [int]$script:ColumnFillLastWidth) {
+                $base = $last.Width - [int]$script:ColumnFitExtra
+                if ($base -ge (Scale-Px 30)) { $last.Width = $base }
+            }
+        }
+        $script:ColumnFitExtra = 0
+        $sum = 0
+        foreach ($column in $lvResults.Columns) { $sum += [int]$column.Width }
+        $extra = $lvResults.ClientSize.Width - $sum
+        if ($extra -gt 0) {
+            $last.Width = $last.Width + $extra
+            $script:ColumnFitExtra = $extra
+        }
+        $script:ColumnFillWidths = (@($lvResults.Columns | ForEach-Object { [int]$_.Width }) -join ',')
+        $script:ColumnFillLastWidth = [int]$last.Width
+    } finally {
+        $script:ColumnFitting = $false
+    }
+}
+
 function Update-RecentCombo {
     if (-not $txtPath -or -not ($txtPath -is [System.Windows.Forms.ComboBox])) { return }
     $script:PathComboUpdating = $true
@@ -5106,36 +6423,48 @@ function Add-RecentFolder {
 function Apply-SettingsToControls {
     param($Settings)
     if (-not $Settings) { return }
-    Set-ComboValue $cmbProvider ([string]$Settings.Provider)
-    Set-ComboValue $cmbSource ([string]$Settings.SourceLanguage)
-    Set-ComboValue $cmbTarget ([string]$Settings.TargetLanguage)
-    Set-ComboValue $cmbCase ([string]$Settings.CaseMode)
-    Set-ComboValue $cmbTranslit ([string]$Settings.Transliteration)
+    # Bulk updates must not fire the per-control handlers (they write status
+    # messages, fix up the include guard and so on). The guard is released
+    # after every value is in place.
+    $script:OptionsUpdating = $true
+    try {
+        Set-ComboValue $cmbProvider ([string]$Settings.Provider)
+        Set-ComboValue $cmbSource ([string]$Settings.SourceLanguage)
+        Set-ComboValue $cmbTarget ([string]$Settings.TargetLanguage)
+        Set-ComboValue $cmbCase ([string]$Settings.CaseMode)
 
-    $txtTemplate.Text        = [string]$Settings.Template
-    $txtExclude.Text         = [string]$Settings.ExcludePattern
-    $txtSkipExt.Text         = [string]$Settings.SkipExtensions
-    $txtExcludeFolders.Text  = [string]$Settings.ExcludeFolders
+        $txtTemplate.Text        = [string]$Settings.Template
+        $txtExclude.Text         = [string]$Settings.ExcludePattern
+        $txtSkipExt.Text         = [string]$Settings.SkipExtensions
+        $txtExcludeFolders.Text  = [string]$Settings.ExcludeFolders
 
-    $numDelay.Value  = [decimal][Math]::Max([int]$numDelay.Minimum,  [Math]::Min([int]$numDelay.Maximum,  [int]$Settings.DelayMs))
-    $numMaxLen.Value = [decimal][Math]::Max([int]$numMaxLen.Minimum, [Math]::Min([int]$numMaxLen.Maximum, [int]$Settings.MaxNameLength))
-    $numDepth.Value  = [decimal][Math]::Max([int]$numDepth.Minimum,  [Math]::Min([int]$numDepth.Maximum,  [int]$Settings.MaxDepth))
-    $numParallel.Value = [decimal][Math]::Max([int]$numParallel.Minimum, [Math]::Min([int]$numParallel.Maximum, [int]$Settings.ParallelRequests))
+        $numDelay.Value  = [decimal][Math]::Max([int]$numDelay.Minimum,  [Math]::Min([int]$numDelay.Maximum,  [int]$Settings.DelayMs))
+        $numMaxLen.Value = [decimal][Math]::Max([int]$numMaxLen.Minimum, [Math]::Min([int]$numMaxLen.Maximum, [int]$Settings.MaxNameLength))
+        $numDepth.Value  = [decimal][Math]::Max([int]$numDepth.Minimum,  [Math]::Min([int]$numDepth.Maximum,  [int]$Settings.MaxDepth))
 
-    $chkFiles.Checked      = [bool]$Settings.IncludeFiles
-    $chkFolders.Checked    = [bool]$Settings.IncludeFolders
-    $chkRecurse.Checked    = [bool]$Settings.Recurse
-    $chkHidden.Checked     = [bool]$Settings.IncludeHidden
-    $chkSkipTarget.Checked = [bool]$Settings.SkipIfTargetLang
-    $chkHide.Checked       = [bool]$Settings.HideUnchanged
-    $chkCsv.Checked        = [bool]$Settings.WriteCsvLog
-    $chkProtect.Checked    = [bool]$Settings.ProtectTags
-    $chkAutoSuffix.Checked = [bool]$Settings.AutoSuffix
+        $chkFiles.Checked      = [bool]$Settings.IncludeFiles
+        $chkFolders.Checked    = [bool]$Settings.IncludeFolders
+        if (-not $chkFiles.Checked -and -not $chkFolders.Checked) { $chkFiles.Checked = $true }
+        $chkRecurse.Checked    = [bool]$Settings.Recurse
+        $chkHidden.Checked     = [bool]$Settings.IncludeHidden
+        $chkSkipTarget.Checked = [bool]$Settings.SkipIfTargetLang
+        $chkHide.Checked       = [bool]$Settings.HideUnchanged
+        $chkCsv.Checked        = [bool]$Settings.WriteCsvLog
+        $chkProtect.Checked    = [bool]$Settings.ProtectTags
+        $chkAutoSuffix.Checked = [bool]$Settings.AutoSuffix
+        $chkBatch.Checked      = [bool]$Settings.BatchRequests
+        $chkOffline.Checked    = [bool]$Settings.Offline
+    } finally {
+        $script:OptionsUpdating = $false
+    }
+
+    $isDeepL = ([string]$cmbProvider.SelectedItem) -eq 'DeepL'
+    $txtApiKey.Enabled = $isDeepL
+    $lblApiKey.ForeColor = if ($isDeepL) { $script:Theme.Foreground } else { $script:Theme.Subtle }
 
     $script:RecentFolders = @(@($Settings.RecentFolders) | Where-Object { $_ } | ForEach-Object { [string]$_ } | Select-Object -First 8)
     Update-RecentCombo
     Apply-ColumnWidths $Settings.ColumnWidths
-    Set-UiMode -Mode ([string]$Settings.UiMode)
 }
 
 function Export-SettingsFile {
@@ -5189,8 +6518,9 @@ function Reset-AllSettings {
 
 function Get-DiagnosticsText {
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('Translate Names diagnostics')
-    $lines.Add('==========================')
+    $diagTitle = $script:AppName + ' diagnostics'
+    $lines.Add($diagTitle)
+    $lines.Add(('=' * $diagTitle.Length))
     $lines.Add('Version: ' + $script:AppVersion)
     $lines.Add('PowerShell: ' + $PSVersionTable.PSVersion.ToString() + ' (' + $PSVersionTable.PSEdition + ')')
     $lines.Add('OS: ' + [System.Environment]::OSVersion.VersionString)
@@ -5207,9 +6537,9 @@ function Get-DiagnosticsText {
     $lines.Add('Skip folders: ' + [string]$txtExcludeFolders.Text)
     $lines.Add('Exclude regex: ' + [string]$txtExclude.Text)
     $lines.Add('Skip extensions: ' + [string]$txtSkipExt.Text)
-    $lines.Add('Depth: ' + [string]$numDepth.Value + '   Delay: ' + [string]$numDelay.Value + '   Parallel: ' + [string]$numParallel.Value)
+    $lines.Add('Depth: ' + [string]$numDepth.Value + '   Delay: ' + [string]$numDelay.Value)
+    $lines.Add('Batch requests: ' + [bool]$chkBatch.Checked + '   Offline: ' + [bool]$chkOffline.Checked)
     $lines.Add('Protect tags: ' + [bool]$chkProtect.Checked + '   Auto suffix: ' + [bool]$chkAutoSuffix.Checked)
-    $lines.Add('Transliteration: ' + [string]$cmbTranslit.SelectedItem)
     $lines.Add('')
     $lines.Add('Preview rows: ' + $script:PreviewItems.Count)
     $lines.Add('Glossary terms: ' + @($script:Glossary).Count)
@@ -5655,6 +6985,9 @@ function Set-FolderPath {
     }
     $resolved = $Path
     if (Test-Path -LiteralPath $Path -PathType Leaf) { $resolved = Split-Path -Parent $Path }
+    # Mixed separators (C:\Folder/Sub) or a relative path break the prefix match
+    # that makes Location relative; store one canonical full path instead.
+    try { $resolved = [System.IO.Path]::GetFullPath($resolved) } catch { }
     if (-not (Test-Path -LiteralPath $resolved -PathType Container)) { return }
 
     $script:ScanRoots      = @($resolved)
@@ -5678,6 +7011,28 @@ $btnPreview.Add_Click({ Start-Scan })
 $btnClear.Add_Click({ Clear-Queue })
 $btnApply.Add_Click({ Start-ApplyJob })
 $btnUndo.Add_Click({ Start-UndoJob })
+$btnOptions.Add_Click({ Show-OptionsDialog })
+$btnHelp.Add_Click({
+    [void](Show-HelpDialog)
+    $script:Glossary = Import-Glossary
+})
+
+$btnSwap.Add_Click({
+    $swap = Get-SwappedLanguages -Source ([string]$cmbSource.SelectedItem) -Target ([string]$cmbTarget.SelectedItem) -FallbackSource ([string]$script:LastExplicitSource)
+    if (-not $swap.Ok) {
+        Set-Status ([string]$swap.Message)
+        return
+    }
+    Set-ComboValue $cmbSource ([string]$swap.Source)
+    Set-ComboValue $cmbTarget ([string]$swap.Target)
+    if ([string]$swap.Source -ne 'Auto-Detect') { $script:LastExplicitSource = [string]$swap.Source }
+    Set-Status ("Languages swapped: {0} -> {1}." -f $swap.Source, $swap.Target)
+})
+
+$cmbSource.Add_SelectedIndexChanged({
+    $selected = [string]$cmbSource.SelectedItem
+    if ($selected -and $selected -ne 'Auto-Detect') { $script:LastExplicitSource = $selected }
+})
 
 $btnCancel.Add_Click({
     if ($script:Context) { $script:Context.Cancel = $true }
@@ -5715,73 +7070,34 @@ $txtPath.Add_KeyDown({
     }
 })
 
-$chkAdvanced.Add_CheckedChanged({
-    if ($script:ModeUpdating) { return }
-    Set-UiMode -Mode $(if ($chkAdvanced.Checked) { 'Advanced' } else { 'Simple' }) -Persist
-})
-
-$menuIncFiles.Add_Click({
-    $chkFiles.Checked = $menuIncFiles.Checked
-    Assert-IncludeChoice -Cleared 'files'
-    Update-IncludeMenu
-})
-$menuIncFolders.Add_Click({
-    $chkFolders.Checked = $menuIncFolders.Checked
-    Assert-IncludeChoice -Cleared 'folders'
-    Update-IncludeMenu
-})
-
-# The Advanced checkboxes are the same two choices, so they get the same guard.
-foreach ($chkInclude in @($chkFiles, $chkFolders)) {
-    $chkInclude.Add_CheckedChanged({
-        if ($script:ModeUpdating) { return }
-        $cleared = if ($this -eq $chkFolders) { 'folders' } else { 'files' }
-        Assert-IncludeChoice -Cleared $cleared
-        Update-IncludeMenu
-    })
-}
-$menuIncRecurse.Add_Click({
-    $chkRecurse.Checked = $menuIncRecurse.Checked
-    Update-IncludeMenu
-})
-$menuIncHidden.Add_Click({
-    $chkHidden.Checked = $menuIncHidden.Checked
-    Update-IncludeMenu
-})
-$menuInclude.Add_Opening({ Update-IncludeMenu })
-
-$btnGlossary.Add_Click({
-    [void](Show-HelpDialog)
-    $script:Glossary = Import-Glossary
-})
-
-$btnDefaults.Add_Click({
-    $answer = Show-Message -Text "Restore the default name template, skip folders, exclude regex and skip extensions?`r`n`r`nOther options are left untouched." -Title 'Restore defaults' -Buttons 'YesNo' -Icon 'Question'
-    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-    $txtTemplate.Text      = '{translated}'
-    $txtExcludeFolders.Text = $script:DefaultSkipFolders
-    $txtExclude.Text       = ''
-    $txtSkipExt.Text       = ''
-    Set-Status 'Defaults restored: template, skip folders, exclude regex, skip extensions.'
-})
-
 $cmbProvider.Add_SelectedIndexChanged({
     $isDeepL = ([string]$cmbProvider.SelectedItem) -eq 'DeepL'
     $txtApiKey.Enabled = $isDeepL
     $lblApiKey.ForeColor = if ($isDeepL) { $script:Theme.Foreground } else { $script:Theme.Subtle }
 })
 
-$chkHide.Add_CheckedChanged({ Update-ResultsView })
-$txtFilter.Add_TextChanged({ Update-ResultsView })
-$chkFailedOnly.Add_CheckedChanged({ Update-ResultsView })
-$chkConflictOnly.Add_CheckedChanged({ Update-ResultsView })
+$chkOffline.Add_CheckedChanged({
+    if ($script:OptionsUpdating) { return }
+    if ($chkOffline.Checked) { Set-Status 'Offline mode: only cached translations will be used.' }
+    else { Set-Status 'Online mode: new names will be translated.' }
+})
 
-$chkFiles.Add_CheckedChanged({
-    if (-not $chkFiles.Checked -and -not $chkFolders.Checked) { $chkFolders.Checked = $true }
-})
-$chkFolders.Add_CheckedChanged({
-    if (-not $chkFiles.Checked -and -not $chkFolders.Checked) { $chkFiles.Checked = $true }
-})
+# Files and folders cannot both be off: the second one to be cleared turns the
+# other one back on, so a scan cannot silently match nothing.
+foreach ($chkInclude in @($chkFiles, $chkFolders)) {
+    $chkInclude.Add_CheckedChanged({
+        if ($script:OptionsUpdating) { return }
+        if (-not $chkFiles.Checked -and -not $chkFolders.Checked) {
+            if ($this -eq $chkFiles) { $chkFolders.Checked = $true } else { $chkFiles.Checked = $true }
+            Set-Status 'Kept one item type selected so something is included.'
+        }
+    })
+}
+
+foreach ($filterControl in @($chkHide, $chkFailedOnly, $chkConflictOnly)) {
+    $filterControl.Add_CheckedChanged({ Update-ResultsView; Update-Counts })
+}
+$txtFilter.Add_TextChanged({ Update-ResultsView; Update-Counts })
 
 $lvResults.Add_ColumnClick({
     param($sender, $e)
@@ -5876,17 +7192,31 @@ $menu.Add_Opening({
     $menuExport.Enabled = ($script:PreviewItems.Count -gt 0)
 })
 
+function Set-DropHighlight {
+    param([bool]$Active)
+    if (-not $script:InteropReady -or -not $dropZone) { return }
+    $dropZone.BorderColor = if ($Active) { $script:AccentPrimary } else { $script:Theme.Border }
+    $dropZone.BorderThickness = if ($Active) { 2 } else { 1 }
+    $dropZone.Invalidate()
+}
+
 $form.Add_DragEnter({
     param($sender, $e)
-    $e.Effect = if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
-        [System.Windows.Forms.DragDropEffects]::Copy
+    if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+        $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+        Set-DropHighlight -Active $true
     } else {
-        [System.Windows.Forms.DragDropEffects]::None
+        $e.Effect = [System.Windows.Forms.DragDropEffects]::None
     }
+})
+
+$form.Add_DragLeave({
+    Set-DropHighlight -Active $false
 })
 
 $form.Add_DragDrop({
     param($sender, $e)
+    Set-DropHighlight -Active $false
     $paths = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
     if (-not $paths -or $paths.Count -eq 0) { return }
     # One folder behaves as before; several folders and files are queued
@@ -6002,6 +7332,14 @@ $form.Add_FormClosed({
 $txtApiKey.Enabled = (([string]$cmbProvider.SelectedItem) -eq 'DeepL')
 $lblApiKey.ForeColor = if ($txtApiKey.Enabled) { $script:Theme.Foreground } else { $script:Theme.Subtle }
 
+# Remember the last concrete source so Swap still works when the source box is
+# on Auto-Detect: the old target becomes the source, this one the new target.
+$script:LastExplicitSource = ''
+$savedSource = [string]$script:Settings.SourceLanguage
+if ($savedSource -and $savedSource -ne 'Auto-Detect' -and $script:LangMap.ContainsKey($savedSource)) {
+    $script:LastExplicitSource = $savedSource
+}
+
 # Keep one snapshot per app version in the data folder, so a bad edit to the
 # script can always be compared against (or restored from) the last good copy.
 try {
@@ -6020,7 +7358,7 @@ try {
 # activate itself and swallow the run before any report is written.
 $smokeMode = [bool]($env:TRANSLATENAMES_SMOKE_APPLY -or $env:TRANSLATENAMES_SMOKE_HELP -or
                       $env:TRANSLATENAMES_SMOKE_SETTINGS -or $env:TRANSLATENAMES_SMOKE_VIRTUAL -or
-                      $env:TRANSLATENAMES_SMOKE_EDIT)
+                      $env:TRANSLATENAMES_SMOKE_EDIT -or $env:TRANSLATENAMES_SMOKE_GLOSSARY)
 try {
     if ($smokeMode) {
         Write-BootLog 'mutex-skipped-smoke'
@@ -6057,7 +7395,7 @@ try {
 
 Update-RecentCombo
 Apply-ColumnWidths $script:Settings.ColumnWidths
-Set-UiMode -Mode ([string]$script:Settings.UiMode) -NoFit
+try { Update-ColumnFill } catch { }
 
 if ($InitialPath) {
     # Context menu or command line with a folder: load it, but leave the scan
@@ -6103,12 +7441,15 @@ if ($env:TRANSLATENAMES_SMOKE_HELP) {
         if ($env:TRANSLATENAMES_SMOKE_HELP_REPORT) {
             $helpBody = $script:HelpBodyBox.Text
             $helpLines = @(
+                ('title=' + $helpDialog.Text)
                 ('sections=' + $script:HelpSections.Count)
+                ('titles=' + (($script:HelpSections | ForEach-Object { $_.Title }) -join '|'))
                 ('bodyLength=' + $helpBody.Length)
                 ('firstLine=' + (($helpBody -split "`r?`n")[0]))
                 ('bodyVisible=' + $script:HelpBodyBox.Visible + ' size=' + $script:HelpBodyBox.Width + 'x' + $script:HelpBodyBox.Height)
                 ('fore=' + $script:HelpBodyBox.ForeColor.ToString() + ' back=' + $script:HelpBodyBox.BackColor.ToString())
                 ('client=' + $helpDialog.ClientSize.Width + 'x' + $helpDialog.ClientSize.Height)
+                ('buttonCount=' + @($script:HelpButtons).Count)
             )
             foreach ($helpButton in $script:HelpButtons) {
                 $inside = ($helpButton.Left -ge 0 -and $helpButton.Top -ge 0 -and
@@ -6121,6 +7462,21 @@ if ($env:TRANSLATENAMES_SMOKE_HELP) {
         if ($env:TRANSLATENAMES_SMOKE_SHOT) {
             $bitmap = New-Object System.Drawing.Bitmap($helpDialog.Width, $helpDialog.Height)
             $helpDialog.DrawToBitmap($bitmap, (New-Object System.Drawing.Rectangle(0, 0, $helpDialog.Width, $helpDialog.Height)))
+            # The parent render leaves a native EDIT control blank; paste the
+            # body's own render at its screen position, like the inline editor.
+            $bodyBox = $script:HelpBodyBox
+            if ($bodyBox -and $bodyBox.Visible -and $bodyBox.Width -gt 0) {
+                $bodyShot = New-Object System.Drawing.Bitmap($bodyBox.Width, $bodyBox.Height)
+                try {
+                    $bodyBox.DrawToBitmap($bodyShot, (New-Object System.Drawing.Rectangle(0, 0, $bodyBox.Width, $bodyBox.Height)))
+                    $boxScreen = $bodyBox.Parent.RectangleToScreen($bodyBox.Bounds)
+                    $offsetX = $boxScreen.X - $helpDialog.Bounds.X
+                    $offsetY = $boxScreen.Y - $helpDialog.Bounds.Y
+                    $canvas = [System.Drawing.Graphics]::FromImage($bitmap)
+                    try { $canvas.DrawImageUnscaled($bodyShot, $offsetX, $offsetY) }
+                    finally { $canvas.Dispose() }
+                } finally { $bodyShot.Dispose() }
+            }
             $bitmap.Save($env:TRANSLATENAMES_SMOKE_SHOT, [System.Drawing.Imaging.ImageFormat]::Png)
             $bitmap.Dispose()
         }
@@ -6130,6 +7486,100 @@ if ($env:TRANSLATENAMES_SMOKE_HELP) {
         $form.Close()
         try { $form.Dispose() } catch { }
     }
+    return
+}
+
+# Glossary-editor automation: drives the real editor model and dialog controls
+# (add, update, remove, save) on a seeded CSV, then exits.
+if ($env:TRANSLATENAMES_SMOKE_GLOSSARY) {
+    $glossaryReport = $env:TRANSLATENAMES_SMOKE_GLOSSARY
+    $form.ShowInTaskbar = $false
+    $form.Opacity = 0.01
+    $form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+    $glossaryChecks = New-Object System.Collections.Generic.List[string]
+    try {
+        $seed = Join-Path $script:DataDir 'seed-glossary.csv'
+        [System.IO.File]::WriteAllText($seed, (@(
+            '# test glossary'
+            'source,target,case'
+            '"Amaterasu, the sun","Shrine, Light",no'
+            'NASA,NASA,yes'
+            'OldWord,OldTarget,no'
+        ) -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $seeded = @(Import-Glossary -Path $seed)
+        $glossaryChecks.Add('seeded=' + $seeded.Count)
+        $quoted = @($seeded | Where-Object { $_.Source -eq 'Amaterasu, the sun' })
+        $glossaryChecks.Add('quoted=' + [bool]($quoted.Count -eq 1 -and $quoted[0].Target -eq 'Shrine, Light'))
+        $caseTerm = @($seeded | Where-Object { $_.Source -eq 'NASA' })
+        $glossaryChecks.Add('case=' + [bool]($caseTerm.Count -eq 1 -and $caseTerm[0].CaseSensitive))
+
+        Initialize-GlossaryEditor -Terms $seeded
+        $dialog = New-GlossaryDialog
+        try {
+            if ($env:TRANSLATENAMES_SMOKE_SHOT) {
+                $dialog.ShowInTaskbar = $false
+                $dialog.Opacity = 0.01
+                $dialog.StartPosition = 'Manual'
+                $dialog.Location = New-Object System.Drawing.Point(-2400, -2400)
+                $dialog.Show($form)
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            Update-GlossaryEditorView
+            $glossaryChecks.Add('dialogRows=' + $script:GlossaryListView.Items.Count)
+            $glossaryChecks.Add('title=' + $dialog.Text)
+            $glossaryChecks.Add('dialogCols=' + $script:GlossaryListView.Columns.Count)
+            # Selecting a row fills the field boxes.
+            Update-GlossaryEditorView -SelectIndex 0
+            Set-GlossaryEditorFields -Index 0
+            $glossaryChecks.Add('selectFills=' + [bool]($script:GlossarySourceBox.Text -eq 'Amaterasu, the sun' -and $script:GlossaryTargetBox.Text -eq 'Shrine, Light'))
+            if ($env:TRANSLATENAMES_SMOKE_SHOT) {
+                [System.Windows.Forms.Application]::DoEvents()
+                $glossShot = New-Object System.Drawing.Bitmap($dialog.Width, $dialog.Height)
+                $dialog.DrawToBitmap($glossShot, (New-Object System.Drawing.Rectangle(0, 0, $dialog.Width, $dialog.Height)))
+                $glossShot.Save($env:TRANSLATENAMES_SMOKE_SHOT, [System.Drawing.Imaging.ImageFormat]::Png)
+                $glossShot.Dispose()
+            }
+
+            # Add through the real textboxes, then Update the same term.
+            $script:GlossarySourceBox.Text = 'Konohana'
+            $script:GlossaryTargetBox.Text = 'Flower Child'
+            $script:GlossaryCaseBox.Checked = $false
+            $addedIndex = Add-GlossaryEditorTerm -Source $script:GlossarySourceBox.Text -Target $script:GlossaryTargetBox.Text -CaseSensitive ([bool]$script:GlossaryCaseBox.Checked)
+            $glossaryChecks.Add('added=' + [bool]($addedIndex -ge 0 -and $script:GlossaryListView.Items.Count -eq 4))
+            $updatedIndex = Add-GlossaryEditorTerm -Source 'konohana' -Target 'Blossom Child' -CaseSensitive $false
+            $glossaryChecks.Add('updated=' + [bool]($updatedIndex -eq $addedIndex -and $script:GlossaryEditTerms.Count -eq 4 -and $script:GlossaryEditTerms[$updatedIndex].Target -eq 'Blossom Child'))
+
+            # Remove OldWord.
+            $removeIndex = -1
+            for ($i = 0; $i -lt $script:GlossaryEditTerms.Count; $i++) {
+                if ($script:GlossaryEditTerms[$i].Source -eq 'OldWord') { $removeIndex = $i; break }
+            }
+            [void](Remove-GlossaryEditorTerm -Index $removeIndex)
+            $glossaryChecks.Add('removed=' + [bool](@($script:GlossaryEditTerms | Where-Object { $_.Source -eq 'OldWord' }).Count -eq 0 -and $script:GlossaryEditTerms.Count -eq 3))
+            [void](Save-GlossaryEdits -Path $script:GlossaryPath)
+        } finally {
+            $script:GlossaryListView  = $null
+            $script:GlossarySourceBox = $null
+            $script:GlossaryTargetBox = $null
+            $script:GlossaryCaseBox   = $null
+            $script:GlossaryStatus    = $null
+            try { $dialog.Dispose() } catch { }
+        }
+        $reloaded = @(Import-Glossary -Path $script:GlossaryPath)
+        $glossaryChecks.Add('saved=' + $reloaded.Count)
+        $glossaryChecks.Add('savedTerm=' + [bool](@($reloaded | Where-Object { $_.Source -eq 'konohana' -and $_.Target -eq 'Blossom Child' }).Count -eq 1))
+        $glossaryChecks.Add('savedQuoted=' + [bool](@($reloaded | Where-Object { $_.Source -eq 'Amaterasu, the sun' -and $_.Target -eq 'Shrine, Light' }).Count -eq 1))
+        $glossaryChecks.Add('savedPreamble=' + [bool]((Get-Content -LiteralPath $script:GlossaryPath -TotalCount 1) -like '#*'))
+        $glossaryChecks.Add('savedCase=' + [bool](@($reloaded | Where-Object { $_.Source -eq 'NASA' -and $_.CaseSensitive }).Count -eq 1))
+        $glossaryChecks.Add('result=PASS')
+    } catch {
+        $glossaryChecks.Add('result=FAIL ' + $_.Exception.Message)
+        $glossaryChecks.Add('stack=' + $_.ScriptStackTrace)
+    }
+    [System.IO.File]::WriteAllLines($glossaryReport, $glossaryChecks.ToArray())
+    try { $form.Close() } catch { }
+    try { $form.Dispose() } catch { }
     return
 }
 
@@ -6144,6 +7594,25 @@ if ($env:TRANSLATENAMES_SMOKE_SETTINGS) {
     try {
         $before = Get-CurrentSettings
         $checks.Add('settingsKeys=' + $before.Keys.Count)
+        $checks.Add('legacyKeysRemoved=' + [bool](-not ($before.ContainsKey('ParallelRequests') -or $before.ContainsKey('Transliteration') -or $before.ContainsKey('UiMode'))))
+        $checks.Add('defaultBatch=' + [bool]($before.BatchRequests -eq $true))
+        $checks.Add('defaultOffline=' + [bool]($before.Offline -eq $false))
+        $checks.Add('optionsControls=' + [bool]($optionsPanel -and $optionsPanel.Controls.Count -gt 20 -and $btnOptions -and $btnHelp))
+        $checks.Add('headerButtons=' + $btnOptions.Text + '/' + $btnHelp.Text)
+        $checks.Add('googleButton=' + $btnOpenGoogle.Text + '/' + [bool]($btnOpenGoogle.Parent -eq $optionsPanel))
+        $plainLabels = New-Object System.Collections.Generic.List[string]
+        $labelQueue = New-Object System.Collections.Stack
+        $labelQueue.Push($form)
+        $labelQueue.Push($optionsPanel)
+        while ($labelQueue.Count -gt 0) {
+            $labelNode = $labelQueue.Pop()
+            foreach ($labelChild in $labelNode.Controls) {
+                if (($labelChild -is [System.Windows.Forms.Label]) -and (-not ($labelChild -is [TranslateNames.QuietLabel]))) { $plainLabels.Add([string]$labelChild.Text) }
+                if ($labelChild.Controls.Count -gt 0) { $labelQueue.Push($labelChild) }
+            }
+        }
+        $checks.Add('plainLabels=' + $plainLabels.Count + '/' + (($plainLabels | Select-Object -First 2) -join ';'))
+        $checks.Add('quietLabels=' + [bool](($lblTitle -is [TranslateNames.QuietLabel]) -and ($lblSubtitle -is [TranslateNames.QuietLabel]) -and ($lblDropTitle -is [TranslateNames.QuietLabel]) -and ($lblGoogleHint -is [TranslateNames.QuietLabel]) -and ($lblTemplateHint -is [TranslateNames.QuietLabel]) -and ($lblStatus -is [TranslateNames.QuietLabel]) -and ($lblHint -is [TranslateNames.QuietLabel]) -and ($lblFind -is [TranslateNames.QuietLabel])))
 
         $overrides = [pscustomobject]@{
             TargetLanguage = 'German'
@@ -6152,6 +7621,8 @@ if ($env:TRANSLATENAMES_SMOKE_SETTINGS) {
             IncludeFiles   = $false
             DelayMs        = 750
             AutoSuffix     = $false
+            Offline        = $true
+            BatchRequests  = $false
             RecentFolders  = @('C:\', 'D:\')
         }
         Apply-SettingsToControls (ConvertTo-SettingsHashtable $overrides)
@@ -6161,44 +7632,84 @@ if ($env:TRANSLATENAMES_SMOKE_SETTINGS) {
         $checks.Add('includeFiles=' + [string]$chkFiles.Checked)
         $checks.Add('delay=' + [string]$numDelay.Value)
         $checks.Add('autoSuffix=' + [string]$chkAutoSuffix.Checked)
+        $checks.Add('googleUrl=' + (Get-GoogleTranslateUrl -SourceName ([string]$cmbSource.SelectedItem) -TargetName ([string]$cmbTarget.SelectedItem)))
+        $checks.Add('offlineApplied=' + [string]$chkOffline.Checked)
+        $checks.Add('batchApplied=' + [string]$chkBatch.Checked)
         $checks.Add('recent=' + (@($script:RecentFolders) -join ';'))
         $checks.Add('diagnosticsHasVersion=' + [bool]((Get-DiagnosticsText) -match ('Version: ' + [regex]::Escape($script:AppVersion))))
+        $checks.Add('diagnosticsHasBatch=' + [bool]((Get-DiagnosticsText) -match 'Batch requests: False'))
+        $checks.Add('diagnosticsHasOffline=' + [bool]((Get-DiagnosticsText) -match 'Offline: True'))
         $checks.Add('protectedDrive=' + (Get-ProtectedRootReason -Path 'C:\'))
         $checks.Add('protectedTemp=' + [bool](Get-ProtectedRootReason -Path $env:TEMP))
         $checks.Add('columnsPersisted=' + [bool](@($before.ColumnWidths).Count -eq $lvResults.Columns.Count))
 
-        # Simple/advanced switch: same controls, reparented; the advanced block
-        # and the filter bar collapse in Simple mode.
-        $checks.Add('uiModeDefault=' + [string]$script:UserMode)
-        Set-UiMode -Mode 'Advanced' -NoFit
-        $checks.Add('advancedOptionsVisible=' + [bool]$options.Visible)
-        $checks.Add('advancedFilterVisible=' + [bool]$filterRow.Visible)
-        $checks.Add('advancedTargetInHeader=' + [bool]($cmbTarget.Parent -eq $modeRow))
-        $checks.Add('advancedSourceInHeader=' + [bool]($cmbSource.Parent -eq $modeRow))
-        $checks.Add('advancedLimitsInGrid=' + [bool](($numMaxLen.Parent -eq $options) -and ($numDepth.Parent -eq $options)))
-        $checks.Add('advancedIncludeHidden=' + (-not [bool]$btnInclude.Visible))
-        $form.PerformLayout()
-        $advancedRows = $root.GetRowHeights()
-        $checks.Add('advancedOptionsRow=' + [int]$advancedRows[2])
-        $checks.Add('advancedFilterRow=' + [int]$advancedRows[4])
-        Set-UiMode -Mode 'Simple' -NoFit
-        $checks.Add('simpleOptionsHidden=' + (-not [bool]$options.Visible))
-        $checks.Add('simpleFilterHidden=' + (-not [bool]$filterRow.Visible))
-        $checks.Add('simpleTargetInHeader=' + [bool]($cmbTarget.Parent -eq $modeRow))
-        $checks.Add('simpleSourceInHeader=' + [bool]($cmbSource.Parent -eq $modeRow))
-        $checks.Add('simpleIncludeVisible=' + [bool]$btnInclude.Visible)
-        $checks.Add('simpleCheckbox=' + [bool]$chkAdvanced.Checked)
-        $form.PerformLayout()
-        $simpleRows = $root.GetRowHeights()
-        $checks.Add('simpleOptionsRow=' + [int]$simpleRows[2])
-        $checks.Add('simpleFilterRow=' + [int]$simpleRows[4])
-        $checks.Add('simpleListRow=' + [int]$simpleRows[5])
-        # CheckOnClick toggles the item before Click fires, exactly as a real
-        # mouse click does, so PerformClick on an unchecked item means "check it".
+        # Options dialog: opens, hosts the option panel and gives it back intact.
+        $optionDialog = New-OptionsDialog
+        try {
+            $optionDialog.ShowInTaskbar = $false
+            $optionDialog.Opacity = 0.01
+            $optionDialog.StartPosition = 'Manual'
+            $optionDialog.Location = New-Object System.Drawing.Point(-2400, -2400)
+            $optionDialog.Show($form)
+            [System.Windows.Forms.Application]::DoEvents()
+            $checks.Add('optionsDialogOpens=' + [bool]($optionsPanel.Parent -ne $null -and $chkBatch.Visible -and $chkOffline.Visible -and $dropZone.Visible))
+            $checks.Add('labelDoubleClickKeepsClipboard=' + [bool]([TranslateNames.Native]::ProbeLabelDoubleClick($lblTitle.Handle) -and [TranslateNames.Native]::ProbeLabelDoubleClick($lblGoogleHint.Handle) -and [TranslateNames.Native]::ProbeLabelDoubleClick($lblTemplateHint.Handle)))
+            $checks.Add('optionsDialogControls=' + $optionsPanel.Controls.Count + '/' + @($optionsPanel.Controls | Where-Object { $_ -is [System.Windows.Forms.TextBox] }).Count)
+            $optHost = $optionsPanel.Parent
+            $checks.Add('optionsContent=' + $optionsPanel.Height + '/' + $optHost.ClientSize.Height)
+            $checks.Add('optionsFits=' + [bool](-not $optHost.VerticalScroll.Visible))
+            $checks.Add('protectTextFits=' + [bool]($chkProtect.Right -le $optionsPanel.ClientSize.Width))
+            $checks.Add('scanRowFits=' + [bool]($chkHidden.Parent.Right -le ($optionsPanel.ClientSize.Width + 1) -and $chkHidden.Right -le ($chkHidden.Parent.ClientSize.Width + 1)))
+            $checks.Add('inlineRowFits=' + [bool]($chkAutoSuffix.Right -le ($optionsPanel.ClientSize.Width + 1)))
+            $checks.Add('dialogTitle=' + $optionDialog.Text)
+            if ($env:TRANSLATENAMES_SMOKE_SHOT) {
+                $optShot = New-Object System.Drawing.Bitmap($optionDialog.Width, $optionDialog.Height)
+                $optionDialog.DrawToBitmap($optShot, (New-Object System.Drawing.Rectangle(0, 0, $optionDialog.Width, $optionDialog.Height)))
+                $optShot.Save($env:TRANSLATENAMES_SMOKE_SHOT, [System.Drawing.Imaging.ImageFormat]::Png)
+                $optShot.Dispose()
+            }
+        } finally {
+            Detach-OptionsPanel
+            try { $optionDialog.Close() } catch { }
+            try { $optionDialog.Dispose() } catch { }
+        }
+        $checks.Add('optionsPanelDetached=' + [bool]($null -eq $optionsPanel.Parent -and $optionsPanel.Controls.Count -gt 20 -and $chkBatch.Checked -eq $false))
+
+        # Swap: an explicit source trades places with the target; Auto-Detect
+        # uses the last explicit source as the new target; same language is
+        # refused with a status message and the combos stay as they were.
+        Set-ComboValue $cmbSource 'Spanish'
+        Set-ComboValue $cmbTarget 'English'
+        $btnSwap.PerformClick()
+        $checks.Add('swap=' + [string]$cmbSource.SelectedItem + '>' + [string]$cmbTarget.SelectedItem)
+        Set-ComboValue $cmbSource 'Spanish'
+        Set-ComboValue $cmbTarget 'English'
+        Set-ComboValue $cmbSource 'Auto-Detect'
+        $btnSwap.PerformClick()
+        $checks.Add('swapFallback=' + [string]$cmbSource.SelectedItem + '>' + [string]$cmbTarget.SelectedItem)
+        Set-ComboValue $cmbSource 'English'
+        Set-ComboValue $cmbTarget 'English'
+        $btnSwap.PerformClick()
+        $checks.Add('swapSameRefused=' + [bool]($lblStatus.Text -match 'already the same'))
+        $checks.Add('swapSameKept=' + [string]$cmbSource.SelectedItem + '>' + [string]$cmbTarget.SelectedItem)
+        Set-ComboValue $cmbSource 'English'
+        Set-ComboValue $cmbTarget ([string]$script:DefaultSettings.TargetLanguage)
+
+        # Offline toggle writes a clear status message (it was turned on by the
+        # overrides above, so clear it first to get a real CheckedChanged event).
+        $chkOffline.Checked = $false
+        $chkOffline.Checked = $true
+        $checks.Add('offlineStatus=' + [bool]($lblStatus.Text -match 'Offline mode'))
+        $chkOffline.Checked = $false
+
+        # Include guard: clearing both keeps one selected.
+        $savedFiles = [bool]$chkFiles.Checked
+        $savedFolders = [bool]$chkFolders.Checked
         $chkFiles.Checked = $false
-        $menuIncFiles.Checked = $false
-        $menuIncFiles.PerformClick()
-        $checks.Add('includeMenuChecksFile=' + [bool]$chkFiles.Checked)
+        $chkFolders.Checked = $false
+        $checks.Add('includeGuard=' + [string]$chkFiles.Checked + '/' + [string]$chkFolders.Checked)
+        $chkFiles.Checked = $savedFiles
+        $chkFolders.Checked = $savedFolders
 
         $failedRow = New-Object System.Windows.Forms.ListViewItem('File')
         foreach ($text in @('ja', '.', 'a.txt', 'b.txt', 'Failed', '')) { [void]$failedRow.SubItems.Add($text) }
@@ -6206,20 +7717,38 @@ if ($env:TRANSLATENAMES_SMOKE_SETTINGS) {
         $okRow = New-Object System.Windows.Forms.ListViewItem('File')
         foreach ($text in @('ja', '.', 'c.txt', 'd.txt', 'Preview', '')) { [void]$okRow.SubItems.Add($text) }
         $okRow.Tag = [pscustomobject]@{ BaseState = 'Preview'; State = 'Preview' }
+        $conflictRow = New-Object System.Windows.Forms.ListViewItem('File')
+        foreach ($text in @('ja', '.', 'e.txt', 'e (1).txt', 'Conflict', '')) { [void]$conflictRow.SubItems.Add($text) }
+        $conflictRow.Tag = [pscustomobject]@{ BaseState = 'Preview'; State = 'Conflict' }
+        $unchangedRow = New-Object System.Windows.Forms.ListViewItem('File')
+        foreach ($text in @('en', '.', 'f.txt', 'f.txt', 'Unchanged', '')) { [void]$unchangedRow.SubItems.Add($text) }
+        $unchangedRow.Tag = [pscustomobject]@{ BaseState = 'Unchanged'; State = 'Unchanged' }
+
         $chkHide.Checked = $false
+        $chkFailedOnly.Checked = $false
+        $chkConflictOnly.Checked = $false
         $txtFilter.Text = ''
         $chkFailedOnly.Checked = $true
-        $checks.Add('filterFailedOnly=' + [bool]((Test-RowVisible $failedRow) -and -not (Test-RowVisible $okRow)))
+        $checks.Add('filterFailedOnly=' + [bool]((Test-RowVisible $failedRow) -and -not (Test-RowVisible $okRow) -and -not (Test-RowVisible $conflictRow)))
         $chkFailedOnly.Checked = $false
+        $chkConflictOnly.Checked = $true
+        $checks.Add('filterConflictOnly=' + [bool]((Test-RowVisible $conflictRow) -and -not (Test-RowVisible $okRow)))
+        $chkConflictOnly.Checked = $false
+        $chkHide.Checked = $true
+        $checks.Add('filterHideUnchanged=' + [bool]((Test-RowVisible $okRow) -and -not (Test-RowVisible $unchangedRow)))
+        $chkHide.Checked = $false
         $txtFilter.Text = 'a.txt'
         $checks.Add('filterFind=' + [bool]((Test-RowVisible $failedRow) -and -not (Test-RowVisible $okRow)))
+        $txtFilter.Text = 'japanese'
+        $checks.Add('filterFindMiss=' + [bool](-not (Test-RowVisible $okRow)))
         $txtFilter.Text = ''
-        $chkConflictOnly.Checked = $false
+        $checks.Add('filterAll=' + [bool]((Test-RowVisible $failedRow) -and (Test-RowVisible $okRow) -and (Test-RowVisible $unchangedRow)))
 
         $null = Reset-AllSettings
         $checks.Add('afterResetTarget=' + [string]$cmbTarget.SelectedItem)
         $checks.Add('afterResetTemplate=' + [string]$txtTemplate.Text)
-        $checks.Add('afterResetUiMode=' + [string]$script:UserMode)
+        $checks.Add('afterResetOffline=' + [string]$chkOffline.Checked)
+        $checks.Add('afterResetBatch=' + [string]$chkBatch.Checked)
 
         $json = Get-CurrentSettings | ConvertTo-Json -Depth 5
         $roundTrip = ConvertTo-SettingsHashtable ($json | ConvertFrom-Json)
@@ -6356,8 +7885,6 @@ if ($env:TRANSLATENAMES_SMOKE_APPLY) {
         $form.Opacity = 0.01
         $form.Show()
         [System.Windows.Forms.Application]::DoEvents()
-        # Mode checks need both layouts in one run, without saving either.
-        if ($env:TRANSLATENAMES_SMOKE_MODE) { Set-UiMode -Mode ([string]$env:TRANSLATENAMES_SMOKE_MODE) }
 
         # Layout checks need to look at the window at sizes other than the one it
         # was saved at, in particular its own minimum width.
@@ -6451,24 +7978,34 @@ if ($env:TRANSLATENAMES_SMOKE_APPLY) {
         if ($env:TRANSLATENAMES_SMOKE_CLEAR) { Clear-Queue }
 
         # Include-guard check: uncheck both boxes the way a user would and make
-        # sure one comes back, then let the report show the resulting caption.
+        # sure one comes back, then let the report show the resulting state.
         if ($env:TRANSLATENAMES_SMOKE_INCLUDE) {
             $probeSaved = @([bool]$chkFiles.Checked, [bool]$chkFolders.Checked)
+            $probeStatus = $lblStatus.Text
             $chkFiles.Checked = $false
             $chkFolders.Checked = $false
-            Update-IncludeMenu
-            $script:IncludeProbe = '{0}/{1} ({2})' -f $chkFiles.Checked, $chkFolders.Checked, $btnInclude.Text
+            $script:IncludeProbe = '{0}/{1}' -f $chkFiles.Checked, $chkFolders.Checked
             # Put the real settings back: a probe must never be saved as the
             # user's choice, which is exactly what happened once.
             $chkFiles.Checked = $probeSaved[0]
             $chkFolders.Checked = $probeSaved[1]
-            Update-IncludeMenu
+            $lblStatus.Text = $probeStatus
         }
 
         if ($smokeLog) {
             $form.PerformLayout()
             $rowHeights = $root.GetRowHeights()
+            $colSum = 0
+            foreach ($column in $lvResults.Columns) { $colSum += [int]$column.Width }
+            # Real fit test: the wider caption must fit in the space left of the
+            # header buttons. titleFlow is Dock=Fill, so its own width proves nothing.
+            $titleNeed = [Math]::Max($lblTitle.PreferredWidth, $lblSubtitle.PreferredWidth)
+            $titleAvail = $headerRow.ClientSize.Width - $headerButtons.Width
+            $titleFits = ($titleNeed -le $titleAvail)
             $lines = @(
+                ('title=' + $form.Text)
+                ('columns=' + $colSum + '/' + $lvResults.ClientSize.Width)
+                ('titleFits=' + [bool]$titleFits + ' need=' + $titleNeed + ' avail=' + $titleAvail + ' flow=' + $titleFlow.Width)
                 ('preview=' + $script:PreviewItems.Count)
                 ('finalPlan=' + $script:FinalPlan.Count)
                 ('status=' + $lblStatus.Text)
@@ -6477,9 +8014,9 @@ if ($env:TRANSLATENAMES_SMOKE_APPLY) {
                 ('steps=' + $guard)
                 ('client=' + $form.ClientSize.Width + 'x' + $form.ClientSize.Height)
                 ('rows=' + ($rowHeights -join ','))
-                ('pathRow=' + $pathRow.Height + ' options=' + $options.Height + ' actions=' + $actions.Height)
-                ('modeRow=' + $modeRow.Width + 'x' + $modeRow.PreferredSize.Width + ' include=' + $btnInclude.Width + ' advRight=' + ($chkAdvanced.Left + $chkAdvanced.Width))
-                ('includeFiles=' + $chkFiles.Checked + ' includeFolders=' + $chkFolders.Checked + ' includeText=' + $btnInclude.Text + ' includeProbe=' + [string]$script:IncludeProbe)
+                ('headerRow=' + $headerRow.Height + ' dropZone=' + $dropZone.Height + ' langRow=' + $langRow.Height + ' actions=' + $actions.Height + ' filterRow=' + $filterRow.Height)
+                ('includeFiles=' + $chkFiles.Checked + ' includeFolders=' + $chkFolders.Checked + ' includeProbe=' + [string]$script:IncludeProbe)
+                ('offline=' + $chkOffline.Checked + ' batch=' + $chkBatch.Checked + ' provider=' + [string]$cmbProvider.SelectedItem)
                 ('statusLabel=' + $lblStatus.Height + '/' + $lblStatus.PreferredHeight)
                 ('hintLabel=' + $lblHint.Height + '/' + $lblHint.PreferredHeight)
                 ('previewBtn=' + $btnPreview.Height + '/' + $btnPreview.PreferredSize.Height)

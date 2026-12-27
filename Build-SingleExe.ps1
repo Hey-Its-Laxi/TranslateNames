@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds TranslateNames.exe - the whole app in one file.
+    Builds LaxisFilenamesTranslator.exe - the whole app in one file.
 
 .DESCRIPTION
     Compiles a small C# launcher with the .NET Framework compiler that ships
@@ -25,7 +25,7 @@
     The exe is unsigned: SmartScreen may warn the first time on a new machine.
 
 .PARAMETER OutDir
-    Where TranslateNames.exe is written. Default: .\dist next to this script.
+    Where LaxisFilenamesTranslator.exe is written. Default: .\dist next to this script.
 
 .PARAMETER AppPath
     Script to embed. Default: .\TranslateNamesApp.ps1.
@@ -102,9 +102,9 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
-[assembly: AssemblyTitle("Translate Names")]
+[assembly: AssemblyTitle("Laxi's Filenames Translator")]
 [assembly: AssemblyDescription("Bulk-translate file and folder names")]
-[assembly: AssemblyProduct("Translate Names")]
+[assembly: AssemblyProduct("Laxi's Filenames Translator")]
 [assembly: AssemblyVersion("@@VERSION@@")]
 [assembly: AssemblyFileVersion("@@VERSION@@")]
 
@@ -245,12 +245,12 @@ static class Program
         try
         {
             if (GetConsoleWindow() == IntPtr.Zero && !Console.IsOutputRedirected) { AllocConsole(); }
-            Console.Error.WriteLine("Translate Names: " + message);
+            Console.Error.WriteLine("Laxi's Filenames Translator: " + message);
         }
         catch { }
         try
         {
-            System.Windows.Forms.MessageBox.Show(message, "Translate Names",
+            System.Windows.Forms.MessageBox.Show(message, "Laxi's Filenames Translator",
                 System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error);
         }
         catch { }
@@ -260,7 +260,7 @@ static class Program
 $csSource = $csTemplate.Replace('@@VERSION@@', $fileVersion)
 [System.IO.File]::WriteAllText($csPath, $csSource, (New-Object System.Text.UTF8Encoding($false)))
 
-$outPath = Join-Path $OutDir 'TranslateNames.exe'
+$outPath = Join-Path $OutDir 'LaxisFilenamesTranslator.exe'
 if (Test-Path -LiteralPath $outPath) { Remove-Item -LiteralPath $outPath -Force }
 
 # Response file avoids shell-level quoting problems when paths contain spaces.
@@ -279,7 +279,7 @@ $responseLines = @(
 )
 [System.IO.File]::WriteAllLines($responsePath, [string[]]$responseLines, (New-Object System.Text.UTF8Encoding($false)))
 
-Write-Host ("Compiling Translate Names {0} ({1}) ..." -f $version, $(if ($Console) { 'console build' } else { 'windowless GUI build' })) -ForegroundColor Cyan
+Write-Host ("Compiling Laxi's Filenames Translator {0} ({1}) ..." -f $version, $(if ($Console) { 'console build' } else { 'windowless GUI build' })) -ForegroundColor Cyan
 $compilerOutput = & $csc ('@' + $responsePath) 2>&1 | Out-String
 $compilerExit = $LASTEXITCODE
 if ($compilerExit -ne 0) {
@@ -303,7 +303,7 @@ try {
 $file = Get-Item -LiteralPath $outPath
 Write-Host ("Built: {0}" -f $file.FullName) -ForegroundColor Green
 Write-Host ("   size: {0:N0} bytes  version: {1}  subsystem: {2}" -f $file.Length, $version, $(if ($subsystem -eq 2) { 'GUI (no console window)' } else { 'console' }))
-Write-Host '   single file: copy TranslateNames.exe anywhere and run it.'
+Write-Host '   single file: copy LaxisFilenamesTranslator.exe anywhere and run it.'
 Write-Host '   portable data: create an empty TranslateNames.portable file next to the exe.'
 Write-Host '   scripted CLI: Start-Process -Wait (GUI-subsystem apps are fire-and-forget).'
 

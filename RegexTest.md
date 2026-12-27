@@ -2,8 +2,8 @@
 
 If the folder is missing, `\TestRegex.ps1 -Force` builds it next to this file.
 
-Drop `RegexTest\` on the window in **Advanced** mode, then paste a pattern into
-**Exclude regex** and **re-drop the folder**. A drop only lists what matches
+Open **Options**, paste a pattern into **Exclude regex**, close the dialog,
+then **drop `RegexTest\`** on the window. A drop only lists what matches
 (no requests are sent), so the whole pass runs offline — **Preview** is the
 button that translates, and you do not need it here.
 
@@ -40,8 +40,8 @@ for, so the tree is generated rather than committed — run `\TestRegex.ps1
      separators (`Projects\2024\invoice.pdf`).
 - It only applies to items *below* the root. Drop a single file and the pattern
   is never used.
-- An invalid pattern stops Preview with an **Invalid regex** dialog (it is
-  caught before the scan, so nothing is half-filtered).
+- An invalid pattern stops the scan with an **Invalid regex** dialog before
+  anything is listed (so nothing is half-filtered).
 
 ## Anchors, repetition, case
 
@@ -127,7 +127,8 @@ these change nothing (49 → 49):
 - `^node_modules$`
 - `node_modules[\\/]`
 
-Clear **Skip folders**, then Preview again (54 rows). Now:
+Clear **Skip folders** in Options, close the dialog, then re-drop the folder
+(54 rows). Now:
 
 | Paste | Removed | Left |
 |---|---|---|

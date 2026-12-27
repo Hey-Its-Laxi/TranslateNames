@@ -5,7 +5,7 @@ double-click convenience). For handing it to someone - or for dropping it on a
 USB stick - there is now a **single-file build**:
 
 ```
-dist\TranslateNames.exe
+dist\LaxisFilenamesTranslator.exe
 ```
 
 That one file contains the script, does not need the `.vbs`, does not prompt for
@@ -26,7 +26,7 @@ mode is on.
 
 ```powershell
 # from this folder
-.\Build-SingleExe.ps1                 # -> dist\TranslateNames.exe (windowless GUI build)
+.\Build-SingleExe.ps1                 # -> dist\LaxisFilenamesTranslator.exe (windowless GUI build)
 .\Build-SingleExe.ps1 -OutDir D:\Tools
 .\Build-SingleExe.ps1 -Console        # console-subsystem build, waits for CLI calls
 .\Build-SingleExe.ps1 -KeepBuild      # inspect the generated Launcher.cs
@@ -52,7 +52,7 @@ when you need a binary that behaves like a classic command-line tool.
 - Because Windows treats a GUI-subsystem process as fire-and-forget, a terminal
   returns to the prompt immediately. For scripts use
   `Start-Process -Wait` (or run `TranslateNamesApp.ps1` directly), for example:
-  `Start-Process .\dist\TranslateNames.exe -ArgumentList '-SelfTest' -Wait -PassThru`.
+  `Start-Process .\dist\LaxisFilenamesTranslator.exe -ArgumentList '-SelfTest' -Wait -PassThru`.
   Build with `-Console` if you want synchronous CLI behaviour from a plain `&`.
 - Each launch extracts the script to
   `%TEMP%\TranslateNames\TranslateNamesApp-<id>.ps1`, runs Windows PowerShell 5.1
@@ -64,7 +64,7 @@ when you need a binary that behaves like a classic command-line tool.
   to the exe.
 - The exe is **unsigned**. SmartScreen will warn the first time on a new machine;
   "More info -> Run anyway", or sign it with your own code-signing certificate
-  (`signtool sign /f cert.pfx /tr ... dist\TranslateNames.exe`).
+  (`signtool sign /f cert.pfx /tr ... dist\LaxisFilenamesTranslator.exe`).
 
 ## Portable mode
 
@@ -72,13 +72,13 @@ Keep settings, translation cache, glossary, undo journal and version snapshots
 beside the app instead of in `%LOCALAPPDATA%`:
 
 1. Create an empty file named `TranslateNames.portable` next to
-   `TranslateNames.exe`, **or**
+   `LaxisFilenamesTranslator.exe`, **or**
 2. Start it with `-Portable`.
 
 The data goes into `TranslateNamesData\` next to the exe:
 
 ```
-TranslateNames.exe
+LaxisFilenamesTranslator.exe
 TranslateNames.portable        (empty marker, optional)
 TranslateNamesData\
     settings.json
@@ -87,6 +87,11 @@ TranslateNamesData\
     undo-journal.jsonl
     versions\TranslateNamesApp-<version>.ps1
 ```
+
+The marker and the `TranslateNamesData\` folder keep the old `TranslateNames`
+spelling on purpose: data from 4.0 is found again after the rename. The script
+file and the registry key (`HKCU\Software\Classes\...\shell\TranslateNames`)
+keep it too.
 
 From a read-only medium use `-DataDir <writable path>` instead. The context menu
 is optional and the only registry write; without it nothing touches the registry.
@@ -104,13 +109,13 @@ is optional and the only registry write; without it nothing touches the registry
 
 ```powershell
 # GUI build: use Start-Process -Wait so the caller actually waits
-$p = Start-Process .\dist\TranslateNames.exe -ArgumentList '-SelfTest' -Wait -PassThru
+$p = Start-Process .\dist\LaxisFilenamesTranslator.exe -ArgumentList '-SelfTest' -Wait -PassThru
 $p.ExitCode
-Start-Process .\dist\TranslateNames.exe -ArgumentList '-Plan','D:\SomeFolder','-NoNetwork' -Wait
+Start-Process .\dist\LaxisFilenamesTranslator.exe -ArgumentList '-Plan','D:\SomeFolder','-NoNetwork' -Wait
 
 # or launch a -Console build for normal synchronous CLI use
 .\Build-SingleExe.ps1 -Console -OutDir .\dist-cli
-.\dist-cli\TranslateNames.exe -SelfTest
+.\dist-cli\LaxisFilenamesTranslator.exe -SelfTest
 
 # automated apply/undo/portable test used during development:
 # TestLab\Run-CorpusTests.ps1 covers the source form; the packaged exe was

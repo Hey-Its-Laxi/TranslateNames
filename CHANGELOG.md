@@ -1,4 +1,164 @@
-# Translate Names - changelog
+# Laxi's Filenames Translator - changelog
+
+## 4.1.0 - 2026-12-27
+
+### New name
+
+- App renamed to **Laxi's Filenames Translator**; the single-file build is now
+  `LaxisFilenamesTranslator.exe`. Window title, header, dialog titles,
+  context-menu entry, diagnostics heading, Help text, glossary header, the
+  self-test banner and the exe metadata (`FileDescription`, `ProductName`,
+  error dialog) use the new name.
+- Kept on purpose so an upgrade loses nothing: `%LOCALAPPDATA%\TranslateNames`,
+  `TranslateNames.portable`, `TranslateNamesData`, the context-menu registry
+  key (`...\shell\TranslateNames`), the temp folder `%TEMP%\TranslateNames`,
+  the single-instance mutex and the script name `TranslateNamesApp.ps1`.
+
+### Fixes
+
+- Options: the dialog starts at a working size and then fits itself to its
+  content and to the display: at 100% scaling it used to cut `Include hidden`,
+  `Google`, `As returned` and the whole Output section behind a scrollbar. The
+  dialog now grows to show every row, its minimum width follows the
+  What-to-scan row, and it stays inside the display working area so the footer
+  buttons are always reachable. The label column split is 55/45 so provider and
+  capitalisation values are not cut. `Include hidden and system` is now
+  `Include hidden` so all four checkboxes fit on one row; the tooltip still
+  says system entries are skipped by default.
+- Header: title and subtitle are stacked, so the longer name fits beside the
+  `Options` and `Help` buttons at the minimum window width.
+- List: default column widths total 740 logical pixels (`Type` and `Lang` sized
+  for their headers at 100%), the minimum window width is 820 logical pixels,
+  and the last column (`Final target`) takes the unused width of the list. All
+  seven columns are on screen at 100% and 150% scaling without horizontal
+  scrolling, and the blank strip beside the last column is gone (it showed as
+  a white block in dark mode). Saved column widths exclude the automatic fill.
+- Help: the section list column follows the widest section title, so
+  `Providers and troubleshooting` is no longer cut at 100% scaling. The help
+  body is a plain read-only text box, so it also renders in offscreen captures
+  and copies normally. `About this install` lists the real cache file name
+  `cache.json` (it said `translation-cache.json`).
+- Captions stay plain text: double-clicking a label (window title, subtitle,
+  drop-zone heading, status and hint lines, Options labels, headings and
+  hints, dialog labels) no longer copies its text to the clipboard or
+  highlights anything. Windows copies the text of every standard WinForms
+  label on double-click (static-control behavior since Vista); the app now
+  uses a label subclass that ignores the double-click. Editable fields and the
+  Help text body still allow text selection and copy.
+- Location: a folder picked with Browse or typed with mixed separators
+  (`C:\Folder/Sub`) or as a relative path is stored as one canonical full path,
+  so the Location column shows the relative subfolder instead of the full path.
+- Google throttling: when a Google scan stops on HTTP 429, a "Sorry..."
+  page or 4 slowdowns in two minutes, the stop prompt now offers to open
+  Google Translate in your default browser (`Yes`), with the language pair
+  picked in the window (`https://translate.google.com/?sl=...&tl=...&op=translate`).
+  Translate one word there, then click `Preview translations` again; this
+  cleared the block in testing. `Options` > `Open Google Translate` opens the
+  same page at any time, with a hint under it. The headless `-Plan` message is
+  unchanged.
+- Added `Sample/`: 19 folders and 32 files named in 16 languages (release
+  tags, accents, right-to-left script, mixed scripts) to try the app on.
+- Test corpus: `TestCorpus.ps1` now writes cache entries for the root folders,
+  the nested `nfc` folder, `README.txt` and the trimmed `leading space` name, so
+  the apply/undo pass in `Run-CorpusTests.ps1` uses the seeded cache only and
+  never depends on the live provider. Test banners and the corpus README use
+  the new app name.
+- Smoke reports and the corpus suite now check the new window and dialog
+  titles, that the header title fits, that all seven columns fit, and that the
+  Options content, release-tag caption, auto-suffix caption and scan-checkbox
+  row sit inside the dialog.
+
+## 4.0.0 - 2026-12-27
+
+A full overhaul: a modern window, the clutter removed, and the translation
+engine made faster and harder to stop by accident.
+
+### New look
+
+- **One clean window.** Header with title and two buttons (`Options`, `Help`),
+  a rounded dashed drop zone holding the folder box and `Browse...`, a language
+  row (`From`, `Swap`, `To`, `Offline (cached only)`), one action row
+  (`Preview translations`, `Apply renames`, `Undo last apply`, `Cancel`,
+  `Clear list`), the filter bar, the results list and a rounded progress bar.
+  Buttons and bars are owner-drawn C# controls (rounded corners, hover/pressed
+  colours, proper disabled state), the palette is calmer in light mode and the
+  windows still follow Windows dark mode.
+- **One Options dialog** replaces the inline Advanced grid: sections
+  Translation, Names, What to scan, Output, with `Export...`, `Import...`,
+  `Reset defaults` and `Close` along the bottom. `Include files` / `Include
+  folders` can no longer both be cleared (the second one turns the other back
+  on).
+- **Glossary editor.** `Edit glossary...` in Help opens a real editor: list of
+  Source / Target / Case-sensitive terms, Add / Update / Remove / Clear fields,
+  and `Save glossary` writes `glossary.csv` while keeping the comment preamble.
+- Help was rewritten into seven short sections (Quick start; Preview, apply and
+  undo; Options; Glossary; Keyboard shortcuts; Providers and troubleshooting;
+  About this install) with three buttons: `Edit glossary...`,
+  `Open data folder`, `Copy diagnostics`.
+
+### Removed bloat
+
+- Simple / Advanced modes and the `UiMode` setting.
+- The `Include...` drop-down menu and its sync code; the checkboxes in Options
+  are the single source of truth.
+- Transliteration (Off / Append / Replace) and its parser.
+- Parallel requests (1-3 workers) and the `ParallelRequests` setting; the scan
+  uses one worker again, and batch requests cover the latency instead.
+- Old Help buttons that duplicated Options (Open glossary file, Export/Import/
+  Reset settings). Old settings files still load: removed keys are ignored and
+  new keys fall back to defaults.
+
+### Enhanced
+
+- **Batch Google requests** (`translate_a/t`, up to 24 names per request) with
+  automatic fallback to single requests if a batch is refused. DeepL and
+  Offline scans never batch. Toggle: Options > Batch Google requests (on by
+  default).
+- **Offline (cached only)** on the main window: previews and applies cached
+  translations with no network at all; uncached names are marked
+  `Skipped (offline)`.
+- **Swap** button for the language pair. With `Auto-Detect` as the source it
+  uses the last explicit source as the new target; swapping equal languages is
+  refused with a clear status message.
+- **132 languages** in both language boxes.
+- **Clearer provider stops.** HTTP 429, quota errors (456) and a throttling
+  "Sorry..." page stop the scan at once with a message that says what to try;
+  503, timeouts and empty replies keep the 5 s / 10 s / 20 s backoff ladder and
+  the fourth event within two minutes stops the scan. A backoff notice stays
+  visible on the progress line instead of being overwritten by the next
+  `Translating x of y` tick. Three consecutive name failures stop the scan
+  (previously a doomed scan kept retrying every name).
+- **DeepL fixes:** language names are mapped to DeepL codes, and 400/401/403/
+  422/456 responses now produce a specific sentence instead of a generic
+  failure.
+- **`-Plan`** saves the cache after an online run and writes a fatal stop to
+  stderr even with `-Quiet`, so exit code 2 is usable from scripts.
+- Glossary CSV parser accepts quoted fields (commas inside quotes), and the
+  header row is now recognised after leading comment lines.
+- Inline editor takes the exact cell height at 150% DPI (`AutoSize` off, 9.75 pt),
+  so it no longer sits two pixels taller than the row.
+- The Close action stays out of the title bar's hands: Options and Help trap Esc,
+  close with the title-bar X, and the option controls survive the dialog
+  (they are detached before it is disposed).
+
+### Tests and docs
+
+- Self-test: 143 checks (was 113). New: 132 languages, swap, 429/quota throttle
+  classification, provider error sentences, batch response parsing, DeepL code
+  mapping, glossary quoting and round-trip, settings migration.
+- Failure suite: 82 checks across 13 sections (was 69 across 12). New/changed:
+  settings smoke asserts the Options dialog opens and returns its panel, batch/
+  offline defaults and round-trip, swap in both modes, offline status message,
+  include guard and all four filters; section 11 is now offline mode (full
+  preview/apply/undo with the network hook armed), offline plan cache hits and
+  `Skipped (offline)` misses, and a synthetic 429 stop; section 12 checks the
+  seven Help sections and three buttons at the smallest dialog size; section 13
+  drives the glossary editor (seeded quoted CSV, add/update/remove, save and
+  reload). The suite relaxes `ErrorActionPreference` around `-Plan` because a
+  fatal plan now writes to stderr.
+- `TestCorpus.ps1` seeds `BatchRequests`/`Offline` and the new window size;
+  README, TESTING.md and RegexTest.md describe the Options dialog instead of
+  Advanced mode.
 
 ## 2.8.8 - 2026-10-30
 

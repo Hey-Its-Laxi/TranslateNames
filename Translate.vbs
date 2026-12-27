@@ -21,7 +21,7 @@ psScript  = objFSO.BuildPath(scriptDir, SCRIPT_NAME)
 
 If Not objFSO.FileExists(psScript) Then
     MsgBox "Cannot find " & SCRIPT_NAME & " next to this launcher." & vbCrLf & vbCrLf & _
-           "Expected:" & vbCrLf & psScript, vbCritical, "Translate Names"
+           "Expected:" & vbCrLf & psScript, vbCritical, "Laxi's Filenames Translator"
     WScript.Quit 1
 End If
 
@@ -48,7 +48,7 @@ On Error Resume Next
 objShell.Run cmd, SW_HIDE, WAIT_NO
 If Err.Number <> 0 Then
     MsgBox "Could not start PowerShell." & vbCrLf & vbCrLf & _
-           "Error " & Err.Number & ": " & Err.Description, vbCritical, "Translate Names"
+           "Error " & Err.Number & ": " & Err.Description, vbCritical, "Laxi's Filenames Translator"
     WScript.Quit 1
 End If
 On Error GoTo 0
