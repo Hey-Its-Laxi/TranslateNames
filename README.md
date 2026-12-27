@@ -5,17 +5,16 @@ Rename files and folders into any language, using Google Translate or DeepL. Win
 <img width="626" height="448" alt="preview" src="https://github.com/user-attachments/assets/a157be32-834a-41fc-a9ce-ec4322c917b9" />
 <img width="536" height="556" alt="preview-options" src="https://github.com/user-attachments/assets/63bac513-6eea-45a6-8fc7-f751b0def3d1" />
 
-
 ## Download
 
-Get the latest `LaxisFilenamesTranslator.exe` from
-[Releases](https://github.com/Hey-Its-Laxi/TranslateNames/releases/latest).
-The zip there adds `README.md`, `LICENSE` and `Sample/`. To run from these
-script files instead, double-click `Translate.vbs`.
+Get the latest release zip from
+[Releases](https://github.com/Hey-Its-Laxi/Laxis-Filenames-Translator/releases/latest).
+It holds `Laxi's Filenames Translator.exe`, `README.md` and `LICENSE`. Unzip it
+and run the exe. To run from these script files instead, double-click `Translate.vbs`.
 
 ## Use
 
-1. Run `LaxisFilenamesTranslator.exe` (or double-click `Translate.vbs` when using the script files).
+1. Run `Laxi's Filenames Translator.exe` (or double-click `Translate.vbs` when using the script files).
 2. Drop a folder or files onto the window.
 3. Check the languages, click **Preview translations**, fix any name in place, then **Apply renames**.
 
