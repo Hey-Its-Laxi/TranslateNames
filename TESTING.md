@@ -26,12 +26,12 @@ Everything is written under `<workspace>\TestLab\`. The suite never touches your
 
 ## What the suite already checks automatically
 
-1. **Offline self-test** (118 checks): safe names, reserved names, emoji truncation,
-   Unicode/RTL/combining marks, release-tag segmentation, provider parsing,
-   glossary, planner (collisions, chains, cycles, parent/child order),   planner speed at 5 000 rows (fails at 2 000 ms - the old quadratic scheduler needed
-   more than 100 s), journal, corrupt settings/cache/journal, two-batch undo,
-   real rename/undo transactions, and the Archil disk key map (shared files vs
-   per-host undo journal, and the "key-" API key check).
+1. **Offline self-test** (113 checks): safe names, reserved names, emoji
+   truncation, Unicode/RTL/combining marks, release-tag segmentation, provider
+   parsing, glossary, planner (collisions, chains, cycles, parent/child order),
+   planner speed at 5 000 rows (fails at 2 000 ms - the old quadratic scheduler
+   needed more than 100 s), journal, corrupt settings/cache/journal, two-batch
+   undo, and real rename/undo transactions.
 2. **Headless plan**: every scannable entry appears, excluded subtrees
    (`node_modules`, `.git`, `$RECYCLE.BIN`, `System Volume Information`) do not,
    the CSV has the expected columns, exit code 0.
@@ -183,9 +183,9 @@ apply/undo run possible with **no network**.
 5. **Permissions.** Try a folder you cannot write to; expect per-row failures,
    not a crash, and no partial silent loss.
 6. **Huge libraries.** Point it at a few thousand files and watch memory/CPU.
-   The list is virtualised, and planning 20 000 rows measures about 2 s; what
-   still scales with the queue is `Update-FinalPlan`, which re-plans the whole
-   queue after every row edit.
+   The list is virtualised, planning 20 000 rows measures about 2 s, and one
+   row edit stays on a fast path (about 270 ms) unless it forces a full re-plan
+   (a collision or chain).
 7. **Symlinks/junctions.** The app always skips reparse points. Verify that a
    junction inside the tree is reported as skipped, not renamed.
 8. **Packaged exe.** After `Build-SingleExe.ps1`, run

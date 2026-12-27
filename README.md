@@ -1,6 +1,6 @@
 # TranslateNames
 
-Rename files and folders into any language, using Google Translate. Windows, no install.
+Rename files and folders into any language, using Google Translate or DeepL. Windows, no install.
 
 ## Use
 

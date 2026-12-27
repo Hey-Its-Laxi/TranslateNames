@@ -954,179 +954,6 @@ function Compress-Journal {
 
 #endregion
 
-#region ---------------------------------------------------------- Archil disk sync
-# Optional: keep the data folder on an Archil disk so settings, glossary,
-# translation cache and the undo journal survive between runs - and follow you
-# to another machine. The disk work itself lives in Archil\archil-sync.mjs (the
-# `disk` npm package is the TypeScript SDK; there is no PowerShell one), and is
-# called here as a small CLI that answers with one JSON line.
-#
-# Everything in this region is inert unless ARCHIL_API_KEY is set: no key means
-# no Node launch, no network call, and the app behaves exactly as before.
-
-$script:ArchilDir    = if ($script:AppBase) { Join-Path $script:AppBase 'Archil' } else { 'Archil' }
-$script:ArchilScript = Join-Path $script:ArchilDir 'archil-sync.mjs'
-$script:ArchilEnv    = Join-Path $script:ArchilDir '.env'
-$script:ArchilNode   = ''
-
-# Keep in step with SHARED_FILES / HOST_FILES in Archil\archil-sync.mjs.
-$script:ArchilSharedFiles = @('settings.json', 'cache.json', 'glossary.csv')
-$script:ArchilHostFiles   = @('undo-journal.jsonl')
-
-# Where each data file lives on the disk. Shared files are portable; the undo
-# journal holds absolute paths, so each machine gets its own copy.
-function Get-ArchilSyncPlan {
-    param([string]$HostName, [string]$Prefix)
-
-    if ([string]::IsNullOrWhiteSpace($Prefix)) {
-        $Prefix = if ($env:ARCHIL_PREFIX) { [string]$env:ARCHIL_PREFIX } else { 'translate-names' }
-    }
-    $Prefix = $Prefix.Trim().Trim('/')
-    if (-not $Prefix) { $Prefix = 'translate-names' }
-
-    if ([string]::IsNullOrWhiteSpace($HostName)) { $HostName = [string]$env:COMPUTERNAME }
-    $hostSlug = $HostName.ToLowerInvariant() -replace '[^a-z0-9._-]+', '-'
-    $hostSlug = $hostSlug.Trim('-', '.')
-    if (-not $hostSlug) { $hostSlug = 'local' }
-
-    $plan = [ordered]@{}
-    foreach ($file in $script:ArchilSharedFiles) { $plan[$file] = "$Prefix/shared/$file" }
-    foreach ($file in $script:ArchilHostFiles)   { $plan[$file] = "$Prefix/hosts/$hostSlug/$file" }
-    return $plan
-}
-
-# An Archil API key authenticates the control plane and starts with "key-"; a
-# disk token is a mount credential for one disk and is rejected here.
-function Test-ArchilConfigured {
-    param([string]$ApiKey)
-    if ([string]::IsNullOrWhiteSpace($ApiKey)) { return $false }
-    return $ApiKey.Trim().StartsWith('key-', [StringComparison]::OrdinalIgnoreCase)
-}
-
-# Read Archil\.env, if the user created one from .env.example. Real
-# environment variables win, and the values are never written to the console.
-function Import-ArchilEnvFile {
-    param([string]$Path = $script:ArchilEnv)
-    try {
-        if (-not (Test-Path -LiteralPath $Path)) { return }
-        foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
-            $trimmed = $line.Trim()
-            if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
-            $parts = $trimmed -split '=', 2
-            if ($parts.Count -ne 2) { continue }
-            $name = $parts[0].Trim()
-            if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
-            if ([Environment]::GetEnvironmentVariable($name, 'Process')) { continue }
-            $value = $parts[1].Trim().Trim('"').Trim("'")
-            [Environment]::SetEnvironmentVariable($name, $value, 'Process')
-        }
-    } catch { }
-}
-
-function Get-ArchilNodePath {
-    if ($script:ArchilNode -and (Test-Path -LiteralPath $script:ArchilNode)) { return $script:ArchilNode }
-    if ($env:ARCHIL_NODE -and (Test-Path -LiteralPath $env:ARCHIL_NODE)) {
-        $script:ArchilNode = $env:ARCHIL_NODE
-        return $script:ArchilNode
-    }
-    $command = Get-Command node -ErrorAction SilentlyContinue
-    if ($command -and $command.Source) {
-        $script:ArchilNode = [string]$command.Source
-        return $script:ArchilNode
-    }
-    return ''
-}
-
-# Run the helper and answer with its parsed JSON line. Never throws: a broken
-# disk, a missing Node or an offline machine must not take the app down.
-function Invoke-ArchilNode {
-    param([string[]]$Arguments, [int]$TimeoutSeconds = 20)
-
-    try {
-        $node = Get-ArchilNodePath
-        if (-not $node) {
-            return [pscustomobject]@{ ok = $false; error = 'Node.js 22.19 or later was not found on PATH.' }
-        }
-        if (-not (Test-Path -LiteralPath $script:ArchilScript)) {
-            return [pscustomobject]@{ ok = $false; error = ("{0} is missing." -f $script:ArchilScript) }
-        }
-
-        $argumentLine = (@($script:ArchilScript) + @($Arguments)) |
-            ForEach-Object { '"' + ([string]$_).Replace('"', '\"') + '"' }
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName               = $node
-        $startInfo.Arguments              = ($argumentLine -join ' ')
-        $startInfo.UseShellExecute        = $false
-        $startInfo.CreateNoWindow         = $true
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError  = $true
-
-        $process = New-Object System.Diagnostics.Process
-        $process.StartInfo = $startInfo
-        [void]$process.Start()
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        $finished = $process.WaitForExit([int]$TimeoutSeconds * 1000)
-        if (-not $finished) {
-            try { $process.Kill() } catch { }
-            $process.Dispose()
-            return [pscustomobject]@{ ok = $false; error = ("no answer after {0} s" -f $TimeoutSeconds) }
-        }
-        $stdout = $stdoutTask.Result
-        $stderr = $stderrTask.Result
-        $process.Dispose()
-
-        $lastLine = @($stdout -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
-        if (-not $lastLine) {
-            $detail = @($stderr -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
-            $message = if ($detail) { [string]$detail } else { 'the helper printed nothing' }
-            return [pscustomobject]@{ ok = $false; error = $message }
-        }
-        return ($lastLine | ConvertFrom-Json)
-    } catch {
-        return [pscustomobject]@{ ok = $false; error = $_.Exception.Message }
-    }
-}
-
-# Push the data folder to the disk, or pull back what is missing locally.
-# Returns a one-line note for the status bar, or '' when nothing happened.
-function Sync-ArchilSnapshot {
-    param(
-        [ValidateSet('Push', 'Pull')][string]$Action,
-        [int]$TimeoutSeconds = 20
-    )
-
-    try {
-        Import-ArchilEnvFile
-        if ([string]::IsNullOrWhiteSpace($env:ARCHIL_API_KEY)) { return '' }
-        if (-not (Test-ArchilConfigured -ApiKey $env:ARCHIL_API_KEY)) {
-            # A disk token (dsk-...) is a mount credential, not an account key.
-            return 'Archil sync is off: ARCHIL_API_KEY must be an account API key (starts with "key-"), not a disk token.'
-        }
-
-        Initialize-DataDir
-        $result = Invoke-ArchilNode -Arguments @($Action.ToLowerInvariant(), '--dir', $script:DataDir) -TimeoutSeconds $TimeoutSeconds
-        if (-not $result -or -not $result.ok) {
-            $reason = if ($result -and $result.error) { [string]$result.error } else { 'unknown error' }
-            return ("Archil sync failed: {0}" -f $reason)
-        }
-
-        $diskLabel = if ($result.disk -and $result.disk.id) { [string]$result.disk.id } else { 'the disk' }
-        if ($Action -eq 'Push') {
-            $note = "Archil: saved {0} file(s) to {1}" -f @($result.uploaded).Count, $diskLabel
-            if ($result.disk -and $result.disk.created) { $note += ' (new disk)' }
-            return $note
-        }
-        $restored = @($result.downloaded).Count
-        if ($restored -gt 0) { return ("Archil: restored {0} file(s) from {1}" -f $restored, $diskLabel) }
-        return ''
-    } catch {
-        return ("Archil sync failed: {0}" -f $_.Exception.Message)
-    }
-}
-
-#endregion
-
 #region ---------------------------------------------------------- Shared helpers
 # Defined as source text so the background runspace can dot-source the exact
 # same implementations the UI thread uses. One definition, no drift.
@@ -2864,14 +2691,6 @@ function Invoke-SelfTest {
         if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
-    Write-Host 'Archil disk sync'
-    $archilPlan = Get-ArchilSyncPlan -HostName 'PC-1' -Prefix 'translate-names'
-    Test-StringEqual 'archil keeps shared files on the shared prefix' ([string]$archilPlan['settings.json']) 'translate-names/shared/settings.json'
-    Test-StringEqual 'archil keeps the undo journal per host' ([string]$archilPlan['undo-journal.jsonl']) 'translate-names/hosts/pc-1/undo-journal.jsonl'
-    Write-TestCheck 'archil sync stays off without an API key' (-not (Test-ArchilConfigured -ApiKey ''))
-    Write-TestCheck 'archil rejects a disk token as the API key' (-not (Test-ArchilConfigured -ApiKey 'dsk-abc123'))
-    Write-TestCheck 'archil accepts an account API key' (Test-ArchilConfigured -ApiKey 'key-abc123')
-
     Write-Host ''
     if ($script:TestFailed -gt 0) {
         Write-Host ("FAILED: {0} passed, {1} failed" -f $script:TestPassed, $script:TestFailed) -ForegroundColor Red
@@ -3031,10 +2850,6 @@ if ($Plan) {
 #endregion
 
 #region ---------------------------------------------------------- State
-
-# Restore anything missing (settings, glossary, cache, undo journal) from the
-# Archil disk before it is read. A no-op unless ARCHIL_API_KEY is set.
-$null = Sync-ArchilSnapshot -Action Pull
 
 $script:Settings       = Import-Settings
 $script:Cache          = $null
@@ -4960,11 +4775,6 @@ function Complete-Job {
         }
         Set-Status $summary
     }
-
-    # Keep the data folder on the Archil disk, so the journal and settings this
-    # job just wrote are there on the next run (and on another machine).
-    $archilNote = Sync-ArchilSnapshot -Action Push
-    if ($archilNote) { Set-Status ("{0}. {1}" -f $summary, $archilNote) }
 
     Update-FinalPlan
     Set-Progress 1 1

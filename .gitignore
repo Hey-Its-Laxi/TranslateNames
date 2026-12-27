@@ -13,8 +13,6 @@ edit-rows/
 # Local state
 *.portable
 TranslateNamesData/
-Archil/node_modules/
-Archil/.env
 
 # OS / editor noise
 Thumbs.db

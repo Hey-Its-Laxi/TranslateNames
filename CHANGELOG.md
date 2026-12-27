@@ -198,48 +198,6 @@ it was measured first (20 000 rows, `TRANSLATENAMES_SMOKE_VIRTUAL`):
   correct final target at 20 000 rows) and that counting stays under 400 ms, so
   neither can silently go back to seconds.
 
-## 2.7.0 - 2026-10-26
-
-Optional persistence: the app's data folder can now live on an Archil disk, so
-settings, glossary, translation cache and the undo journal survive between runs
-- and follow you to another machine.
-
-- **Archil disk sync (`Archil\`).** A small Node helper (`archil-sync.mjs`, the
-  `disk` npm package - the Archil TypeScript SDK) opens a disk and pushes or
-  pulls four files through the disk's S3-compatible object API:
-
-  | Local file | Key on the disk |
-  |---|---|
-  | `settings.json`, `cache.json`, `glossary.csv` | `translate-names/shared/<file>` |
-  | `undo-journal.jsonl` | `translate-names/hosts/<machine>/<file>` |
-
-  Settings, cache and glossary are portable, so they are shared between
-  machines; the undo journal holds absolute paths, so each machine keeps its
-  own copy (a journal from another PC would point at paths that do not exist
-  here).
-- **When it runs.** A pull before the state is read at startup restores any
-  file that is missing locally (never overwriting an existing one), and a push
-  after Apply or Undo stores the journal those jobs just wrote. The status line
-  reports the result, for example `Archil: saved 3 file(s) to dsk-...`.
-- **Off by default, and quiet about it.** With no `ARCHIL_API_KEY` there is no
-  Node launch and no network call; the app behaves exactly as before. Errors
-  (no Node, offline, bad key, no disk) surface as a status-bar note and never
-  interrupt a rename. The key is read from the environment or from
-  `Archil\.env`, is passed to Node through the environment (never a command
-  line), and is never printed, logged or written anywhere by the app.
-- **Setup:** `Archil\.env.example` declares `ARCHIL_API_KEY=` (empty),
-  `ARCHIL_DISK_ID=`, `ARCHIL_REGION=` and `ARCHIL_PREFIX=`; copy it to `.env`
-  and fill in a key. A key starts with `key-` - a disk token (`dsk-...`) is
-  rejected with a clear message. Without `ARCHIL_DISK_ID` the first disk named
-  `translate-names` is used and created on the first push. Requires Node.js
-  22.19+ and `npm install` in `Archil\` (already installed in this tree).
-- Tests: the offline self-test grew from 101 to 106 checks (the disk key map
-  and the `key-`/disk-token rule are asserted without touching the network).
-- The packaged single-file exe embeds only the script: to use Archil from it,
-  keep the `Archil\` folder (and its `node_modules`) next to
-  `TranslateNames.exe` and install Node.js. Everything else still works without
-  either.
-
 ## 2.6.2 - 2026-10-26
 
 A Simple mode for the common case, and the Include options as a drop-down.
