@@ -2,6 +2,10 @@
 
 Rename files and folders into any language, using Google Translate or DeepL. Windows, no install.
 
+<img width="626" height="448" alt="preview" src="https://github.com/user-attachments/assets/a157be32-834a-41fc-a9ce-ec4322c917b9" />
+<img width="536" height="556" alt="preview-options" src="https://github.com/user-attachments/assets/63bac513-6eea-45a6-8fc7-f751b0def3d1" />
+
+
 ## Download
 
 Get the latest `LaxisFilenamesTranslator.exe` from
